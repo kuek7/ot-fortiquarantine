@@ -1,0 +1,21 @@
+version: "3.8"
+
+services:
+  ot-quarantine:
+    build: .
+    image: ot-fortiquarantine:latest
+    container_name: ot-quarantine
+    # Keep container running so we can exec into it
+    stdin_open: true
+    tty: true
+    # Restart after reboot
+    restart: unless-stopped
+    # Mount config and logs outside the container
+    volumes:
+      - ./config.env:/app/.env:ro
+      - ./logs:/app/logs
+    # Use host networking so the container can reach FMG and OT Security
+    # on the same LAN without extra routing config
+    network_mode: host
+    # Override entrypoint for daemon mode: just sleep; interactive use via docker exec
+    entrypoint: ["sh", "-c", "echo 'ot-quarantine ready. Run: docker exec -it ot-quarantine python3 quarantine.py' && tail -f /dev/null"]

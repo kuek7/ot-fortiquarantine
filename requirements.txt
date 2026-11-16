@@ -1,0 +1,3 @@
+# ot-fortiquarantine — no external dependencies required.
+# The tool uses only Python standard library (urllib, json, ssl, argparse, etc.)
+# Python 3.9+ is required.

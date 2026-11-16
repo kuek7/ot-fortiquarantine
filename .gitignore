@@ -1,0 +1,26 @@
+# credentials — never commit
+.env
+*.env
+!config.example.env
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-uv/
+
+# logs
+*.log
+logs/
+
+# scratch / debug scripts (not part of the tool)
+fix_scope.py
+fmg_fix_interfaces.py
+fmg_full_setup.py
+fmg_install.py
+readd_vm.py
+remove_physical_from_scope.py
+setup.sh
+
+# os
+.DS_Store
