@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 LABEL org.opencontainers.image.title="ot-fortiquarantine" \
       org.opencontainers.image.description="Quarantine OT assets via Tenable OT Security → FortiManager" \
-      org.opencontainers.image.source="https://github.com/dkunzli/ot-fortiquarantine"
+      org.opencontainers.image.source="https://github.com/dkunzli-cyber/ot-fortiquarantine"
 
 WORKDIR /app
 

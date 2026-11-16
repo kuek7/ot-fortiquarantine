@@ -46,13 +46,13 @@ No Python dependencies — uses only the standard library.
 ## Quick install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dkunzli/ot-fortiquarantine/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/dkunzli-cyber/ot-fortiquarantine/main/install.sh | sudo bash
 ```
 
 Or clone and run locally:
 
 ```bash
-git clone https://github.com/dkunzli/ot-fortiquarantine.git
+git clone https://github.com/dkunzli-cyber/ot-fortiquarantine.git
 cd ot-fortiquarantine
 sudo bash install.sh
 ```

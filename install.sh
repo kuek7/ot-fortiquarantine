@@ -4,7 +4,7 @@
 # Tested on: Oracle Linux 8, Ubuntu 22+, Debian 11+, RHEL 8/9, Rocky Linux 8/9
 set -euo pipefail
 
-GITHUB_REPO="https://github.com/dkunzli/ot-fortiquarantine"
+GITHUB_REPO="https://github.com/dkunzli-cyber/ot-fortiquarantine"
 INSTALL_DIR="/opt/ot-fortiquarantine"
 SERVICE_NAME="ot-quarantine"
 CMD_NAME="ot-quarantine"
