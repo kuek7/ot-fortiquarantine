@@ -9,6 +9,10 @@ INSTALL_DIR="/opt/ot-fortiquarantine"
 SERVICE_NAME="ot-quarantine"
 CMD_NAME="ot-quarantine"
 
+# Embedded source tarball (base64-encoded .tar.gz) — injected by build_installer.sh.
+# Empty string = not embedded; installer will fall back to local files or GitHub clone.
+_EMBEDDED_SRC=""
+
 # ── Colours ───────────────────────────────────────────────────────────────────
 R='\033[0m'; BOLD='\033[1m'; DIM='\033[2m'
 RED='\033[31m'; GRN='\033[32m'; YLW='\033[33m'; CYN='\033[36m'
@@ -121,6 +125,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "$SCRIPT_DIR/quarantine.py" && -d "$SCRIPT_DIR/lib" ]]; then
     _info "Using source from script directory: $SCRIPT_DIR"
     SOURCE_DIR="$SCRIPT_DIR"
+elif [[ -n "$_EMBEDDED_SRC" ]]; then
+    _info "Extracting embedded source…"
+    rm -rf /tmp/ot-fortiquarantine-src
+    mkdir -p /tmp/ot-fortiquarantine-src
+    echo "$_EMBEDDED_SRC" | base64 -d | tar -xz -C /tmp/ot-fortiquarantine-src
+    SOURCE_DIR="/tmp/ot-fortiquarantine-src"
+    _ok "Source extracted from installer."
 elif command -v git &>/dev/null && curl -sf --max-time 5 "https://github.com" &>/dev/null; then
     _info "Cloning from GitHub…"
     git clone --depth=1 "$GITHUB_REPO" /tmp/ot-fortiquarantine-src 2>&1 | sed 's/^/    /'
@@ -130,7 +141,8 @@ else
     _err "Could not find source code."
     echo "  Either:"
     echo "    a) Run this script from the ot-fortiquarantine project directory, OR"
-    echo "    b) Ensure git and internet access are available to clone from GitHub"
+    echo "    b) Use the standalone installer (build_installer.sh) for offline deployments, OR"
+    echo "    c) Ensure git and internet access are available to clone from GitHub"
     exit 1
 fi
 

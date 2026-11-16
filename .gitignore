@@ -22,5 +22,8 @@ readd_vm.py
 remove_physical_from_scope.py
 setup.sh
 
+# generated build artifact — rebuild with: bash build_installer.sh
+install-standalone.sh
+
 # os
 .DS_Store
