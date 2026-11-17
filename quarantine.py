@@ -33,10 +33,8 @@ def _load_dotenv(path: Path) -> None:
                 key, _, val = line.partition("=")
                 key = key.strip()
                 val = val.strip().strip('"').strip("'")
-                if val:
-                    os.environ[key] = val
-                else:
-                    os.environ.setdefault(key, val)
+                # Always set — overrides Docker ENV defaults (which are all empty strings)
+                os.environ[key] = val
     except OSError:
         pass
 
@@ -551,8 +549,6 @@ def _quarantine_via_fmg(ip: str, asset_name: str, group_name: str, finding_id: s
             _do_auto_install(fmg)
     except (FortiManagerError, FortiGateError) as exc:
         _error(str(exc))
-        if "does not exist" in str(exc):
-            print(f"Run  ot-quarantine --create-group  to create the {group_name!r} group first.")
         sys.exit(1)
 
     # Offer to resolve the finding in OT Security after a successful quarantine

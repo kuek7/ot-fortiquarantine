@@ -127,7 +127,7 @@ class FortiManagerClient:
         path = self._obj_path("firewall/addrgrp")
         return self._rpc("add", path, {
             "name": name,
-            "member": [],
+            "member": ["none"],  # FortiManager requires at least one member
             "comment": comment or "OT quarantine group — managed by ot-fortiquarantine",
         })
 
@@ -219,10 +219,9 @@ class FortiManagerClient:
 
         group = self.get_address_group(group_name)
         if group is None:
-            raise FortiManagerError(
-                f"Address group {group_name!r} does not exist.\n"
-                "Re-run with --create-group to create it automatically."
-            )
+            log.info("Address group %r not found — creating automatically.", group_name)
+            self.create_address_group(group_name)
+            group = {"member": ["none"]}
 
         existing = [
             m if isinstance(m, str) else m.get("name", "")
@@ -308,12 +307,19 @@ class FortiManagerClient:
         if candidates:
             for dev in devices:
                 if isinstance(dev, dict):
-                    dev_ip = str(dev.get("ip", dev.get("management_ip", "")))
+                    dev_ip = str(dev.get("ip", dev.get("management_ip", ""))).strip()
                     for cand in candidates:
-                        if cand and cand in dev_ip:
+                        if cand and cand == dev_ip:  # exact match — "10.0.0.1" must not match "10.0.0.201"
                             return dev.get("name", "")
         if isinstance(devices[0], dict):
-            return devices[0].get("name", "")
+            name = devices[0].get("name", "")
+            if len(devices) > 1:
+                log.warning(
+                    "_get_device_name: no IP match for candidates %s among %d devices — "
+                    "falling back to first device %r. Set FMG_DEVICE_NAME to avoid this.",
+                    candidates, len(devices), name,
+                )
+            return name
         return ""
 
     def ensure_address_on_device(self, device: str, obj_name: str, ip: str, vdom: str = "root") -> None:
