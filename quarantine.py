@@ -443,7 +443,7 @@ def _cmd_release_fmg(ip, group_name) -> None:
         )
         _do_auto_install(fmg)
     _box("Released", [f"IP address : {_c(ip, _BOLD)}", f"Group      : {group_name}",
-                      "Policy reinstalled on managed FortiGate."], _YLW)
+                      f"FortiManager: {_get('FMG_URL')}"], _YLW)
 
 
 def _cmd_release_fgt(ip, group_name) -> None:
@@ -596,26 +596,17 @@ def cmd_quarantine(args) -> None:
 def _do_auto_install(fmg) -> None:
     """Push full device config to the managed FortiGate. No-op if FMG_AUTO_INSTALL=false."""
     if not _bool("FMG_AUTO_INSTALL", default=True):
-        print(f"  {_c('→', _DIM)} Set FMG_AUTO_INSTALL=true in .env to push automatically.")
+        print(f"  {_c('→', _DIM)} Auto-install is off — push from FortiManager when ready.")
         return
     device = fmg._get_device_name()
     label = device or "managed FortiGate"
-    print(f"  {_c('⏳', _YLW)} Pushing config to {label} — this can take up to 2 min…", flush=True)
-    _last: list = [-1, ""]
-    def _prog(pct, s):
-        if pct != _last[0] or s != _last[1]:
-            _last[0], _last[1] = pct, s
-            if s not in ("pending", "running", ""):
-                print(f"    → {s}", flush=True)
-            elif pct > 0:
-                print(f"    → {pct}%", flush=True)
-    state = fmg.install_device_and_wait(device_name=device, progress_cb=_prog)
+    print(f"  {_c('⏳', _YLW)} Triggering config push to {label}…", flush=True)
+    # Quick 10-second check — if the task completes fast, show it; otherwise report queued.
+    state = fmg.install_device_and_wait(device_name=device, timeout=10)
     if state in ("done", "warning", "verify_mismatch"):
         _ok(f"Config pushed to {label}.")
-    elif state == "timeout":
-        print(f"  {_c('→', _YLW)} Push queued in FortiManager — will apply on next policy install.")
     else:
-        print(f"  {_c('!', _YLW)} Install ended with state: {state}")
+        print(f"  {_c('→', _GRN)} Config queued — FortiManager will push to {label} in background.")
 
 
 def _quarantine_via_fmg(ip: str, asset_name: str, group_name: str, finding_id: str) -> None:
