@@ -183,12 +183,21 @@ fi
 
 echo
 echo -e "  ${BOLD}TLS / Security${R}"
-TLS_VERIFY=$(_ask "Verify TLS certificates? (true/false)" "false")
+echo "  OT environments often use self-signed certificates."
+echo "  Disable TLS verification only if your FortiManager/FortiGate use self-signed certs."
+if _confirm "Use valid/trusted TLS certificates? (No = accept self-signed)"; then
+    TLS_VERIFY="true"
+    _ok "TLS verification enabled — connections will be validated."
+else
+    TLS_VERIFY="false"
+    _warn "TLS verification disabled — self-signed certificates accepted."
+fi
 
 # ── Step 4: Write config ──────────────────────────────────────────────────────
 _hdr "Step 4 — Writing config"
 
 mkdir -p "$INSTALL_DIR/logs"
+chown 1001:1001 "$INSTALL_DIR/logs" 2>/dev/null || true
 CONFIG_FILE="$INSTALL_DIR/config.env"
 
 cat > "$CONFIG_FILE" <<EOF

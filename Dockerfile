@@ -6,11 +6,14 @@ LABEL org.opencontainers.image.title="ot-fortiquarantine" \
 
 WORKDIR /app
 
+# Non-root runtime user — UID 1001 is used by the host to set log dir ownership
+RUN groupadd -r -g 1001 otq && useradd -r -u 1001 -g otq -s /sbin/nologin -d /app otq
+
 # Copy project (no external deps — pure stdlib)
 COPY quarantine.py ./
 COPY lib/ ./lib/
 
-RUN chmod +x quarantine.py
+RUN chmod +x quarantine.py && chown -R otq:otq /app
 
 # Config and logs live in mounted volumes
 VOLUME ["/app/config", "/app/logs"]
@@ -29,6 +32,8 @@ ENV OT_URL="" \
     FGT_PASSWORD="" \
     TLS_VERIFY="false" \
     LOG_FILE="/app/logs/quarantine-audit.log"
+
+USER otq
 
 ENTRYPOINT ["python3", "quarantine.py"]
 CMD []
