@@ -367,6 +367,10 @@ class FortiManagerClient:
     ) -> str:
         """Push full device config from FortiManager to the managed FortiGate."""
         import time
+        # FortiManager returns task state as an integer: 0=pending, 1=running,
+        # 2=canceling, 3=cancelled, 4=done, 5=error, 6=warning, 7=aborted
+        _INT_STATE = {0: "pending", 1: "running", 2: "canceling", 3: "cancelled",
+                      4: "done", 5: "error", 6: "warning", 7: "aborted"}
         if not device_name:
             device_name = self._get_device_name()
         if not device_name:
@@ -390,12 +394,16 @@ class FortiManagerClient:
                 t = self._rpc("get", f"/task/task/{task_id}", {})
                 if isinstance(t, dict):
                     last_task = t
-                state = t.get("state", "") if isinstance(t, dict) else ""
-                pct   = t.get("percent", 0) if isinstance(t, dict) else 0
+                raw_state = t.get("state", "") if isinstance(t, dict) else ""
+                if isinstance(raw_state, int):
+                    state = _INT_STATE.get(raw_state, str(raw_state))
+                else:
+                    state = str(raw_state).lower()
+                pct = t.get("percent", 0) if isinstance(t, dict) else 0
                 seen_max = max(seen_max, pct)
                 if progress_cb:
                     progress_cb(seen_max, state)
-                if state in ("done", "error", "warning", "cancelled", "aborted"):
+                if state in ("done", "error", "warning", "cancelled", "canceled", "aborted"):
                     if state == "error":
                         try:
                             detail = self._rpc("get", f"/task/task/{task_id}")
@@ -419,6 +427,8 @@ class FortiManagerClient:
     ) -> str:
         """Install a policy package and poll until done. Returns final state string."""
         import time
+        _INT_STATE = {0: "pending", 1: "running", 2: "canceling", 3: "cancelled",
+                      4: "done", 5: "error", 6: "warning", 7: "aborted"}
         result = self.install_policy_package(pkg_name, target_devices)
         task_id = result.get("task") if isinstance(result, dict) else None
         if not task_id:
@@ -428,11 +438,15 @@ class FortiManagerClient:
             time.sleep(4)
             try:
                 t = self._rpc("get", f"/task/task/{task_id}", {})
-                state = t.get("state", "") if isinstance(t, dict) else ""
-                pct   = t.get("percent", 0) if isinstance(t, dict) else 0
+                raw_state = t.get("state", "") if isinstance(t, dict) else ""
+                if isinstance(raw_state, int):
+                    state = _INT_STATE.get(raw_state, str(raw_state))
+                else:
+                    state = str(raw_state).lower()
+                pct = t.get("percent", 0) if isinstance(t, dict) else 0
                 if progress_cb:
                     progress_cb(pct, state)
-                if state in ("done", "error", "warning", "cancelled", "aborted"):
+                if state in ("done", "error", "warning", "cancelled", "canceled", "aborted"):
                     return state
             except FortiManagerError:
                 pass

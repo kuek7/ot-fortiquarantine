@@ -600,15 +600,20 @@ def _do_auto_install(fmg) -> None:
         return
     device = fmg._get_device_name()
     label = device or "managed FortiGate"
-    print(f"  {_c('⏳', _YLW)} Pushing config to {label} — this can take up to 2 min…")
-    print(f"  ", end="", flush=True)
-    state = fmg.install_device_and_wait(
-        device_name=device,
-        progress_cb=lambda pct, s: print(f"\r  Pushing to {label}… {pct}%   ", end="", flush=True),
-    )
-    print()
+    print(f"  {_c('⏳', _YLW)} Pushing config to {label} — this can take up to 2 min…", flush=True)
+    _last: list = [-1, ""]
+    def _prog(pct, s):
+        if pct != _last[0] or s != _last[1]:
+            _last[0], _last[1] = pct, s
+            if s not in ("pending", "running", ""):
+                print(f"    → {s}", flush=True)
+            elif pct > 0:
+                print(f"    → {pct}%", flush=True)
+    state = fmg.install_device_and_wait(device_name=device, progress_cb=_prog)
     if state in ("done", "warning", "verify_mismatch"):
         _ok(f"Config pushed to {label}.")
+    elif state == "timeout":
+        print(f"  {_c('→', _YLW)} Push queued in FortiManager — will apply on next policy install.")
     else:
         print(f"  {_c('!', _YLW)} Install ended with state: {state}")
 
