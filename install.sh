@@ -174,7 +174,7 @@ _ok "Files installed to $INSTALL_DIR"
 
 # ── Step 3: Configuration ─────────────────────────────────────────────────────
 _hdr "Step 3 — Configuration"
-echo "  Answer each question — all fields are required."
+echo "  Answer each question — required fields are enforced."
 echo "  Press Enter to accept the value shown in [brackets]."
 echo "  The installer verifies each connection before moving on."
 
@@ -342,38 +342,58 @@ else
     _warn "Auto-push disabled — remember to push policy manually after each quarantine/release."
 fi
 
-# 9 ── FortiGate direct access — REQUIRED ─────────────────────────────────────
-_field "FortiGate — URL  [10/12]" \
-    "The URL of the FortiGate firewall itself (not FortiManager). Required for instant quarantine." \
-    "Example: https://10.0.0.1"
-while true; do
-    _ask "FortiGate URL" "https://10.0.0.1"; FGT_URL="${_REPLY%/}"
-    if [[ -z "$FGT_URL" ]]; then _warn "FortiGate URL cannot be empty."; continue; fi
-    _info "Checking FortiGate is reachable at ${FGT_URL}…"
-    HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
-        "${FGT_URL}/" 2>/dev/null || echo "000")
-    if [[ "$HTTP_CODE" != "000" ]]; then
-        _ok "FortiGate is reachable."
+# 9 ── FortiGate direct access — optional ─────────────────────────────────────
+_field "FortiGate — Direct Access  [10/12]  (recommended)" \
+    "Direct access pushes the host address object to the FortiGate immediately, so quarantine" \
+    "takes effect in seconds. Without it, quarantine waits for FortiManager to sync (up to a minute)." \
+    "For multi-FortiGate deployments, point this to the FortiGate that manages the OT network segment."
+
+FGT_URL=""
+FGT_USERNAME="admin"
+FGT_PASSWORD=""
+
+if _confirm "Configure direct FortiGate access?"; then
+    _field "FortiGate — URL  [10/12]" \
+        "The URL of the FortiGate firewall itself (not FortiManager)." \
+        "Example: https://10.0.0.1"
+    while true; do
+        _ask "FortiGate URL" "https://10.0.0.1"; FGT_URL="${_REPLY%/}"
+        if [[ -z "$FGT_URL" ]]; then _warn "FortiGate URL cannot be empty."; continue; fi
+        _info "Checking FortiGate is reachable at ${FGT_URL}…"
+        HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
+            "${FGT_URL}/" 2>/dev/null || echo "000")
+        if [[ "$HTTP_CODE" != "000" ]]; then
+            _ok "FortiGate is reachable."
+            break
+        fi
+        _warn "Could not reach ${FGT_URL} — check the URL or network. Re-enter to try again."
+    done
+
+    _field "FortiGate — Admin Username  [11/12]" \
+        "The admin account on the FortiGate. Can be the same as FortiManager or separate."
+    while true; do
+        _ask "Username" "admin"; FGT_USERNAME="$_REPLY"
+        [[ -z "$FGT_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
         break
+    done
+
+    _field "FortiGate — Admin Password  [12/12]" \
+        "Password for the FortiGate admin account above. Input is hidden."
+    while true; do
+        _ask_secret "Password"; FGT_PASSWORD="$_REPLY"
+        [[ -z "$FGT_PASSWORD" ]] && { _warn "Password cannot be empty."; continue; }
+        break
+    done
+else
+    if [[ "$FMG_AUTO_INSTALL" == "false" ]]; then
+        echo
+        _warn "Important: auto-push is also disabled. Quarantine will NOT take effect until"
+        _warn "you manually push the policy in FortiManager after each operation."
+        echo
+    else
+        _warn "Skipped — quarantine relies on FortiManager auto-push only (~seconds to 1 minute delay)."
     fi
-    _warn "Could not reach ${FGT_URL} — check the URL or network. Re-enter to try again."
-done
-
-_field "FortiGate — Admin Username  [11/12]" \
-    "The admin account on the FortiGate. Can be the same as FortiManager or separate."
-while true; do
-    _ask "Username" "admin"; FGT_USERNAME="$_REPLY"
-    [[ -z "$FGT_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
-    break
-done
-
-_field "FortiGate — Admin Password  [12/12]" \
-    "Password for the FortiGate admin account above. Input is hidden."
-while true; do
-    _ask_secret "Password"; FGT_PASSWORD="$_REPLY"
-    [[ -z "$FGT_PASSWORD" ]] && { _warn "Password cannot be empty."; continue; }
-    break
-done
+fi
 
 # ── TLS verification ──────────────────────────────────────────────────────────
 _field "TLS Certificate Verification" \
