@@ -27,42 +27,47 @@ _field() {
     echo
     echo -e "  ${BOLD}${CYN}▸ $1${R}"
     echo -e "  $2"
-    [[ -n "${3:-}" ]] && echo -e "  ${DIM}$3${R}"
+    if [[ -n "${3:-}" ]]; then
+        echo -e "  ${DIM}$3${R}"
+    fi
 }
+# All input helpers store their result in _REPLY — no $() subshell needed.
+# This avoids set -e / read interaction bugs that cause silent exits.
+_REPLY=""
 _ask() {
-    # Always read/write via /dev/tty so prompts work inside $() substitutions.
-    local prompt="$1" default="${2:-}" var
+    local prompt="$1" default="${2:-}"
     local hint="${default:+  ${DIM}[${default}]${R}}"
-    printf "${BOLD}  %s${R}%b: " "$prompt" "$hint" >/dev/tty
-    IFS= read -r var </dev/tty || var=""
-    echo "${var:-$default}"
+    printf "${BOLD}  %s${R}%b: " "$prompt" "$hint"
+    IFS= read -r _REPLY || _REPLY=""
+    _REPLY="${_REPLY:-$default}"
 }
 _ask_secret() {
-    local prompt="$1" var
-    printf "${BOLD}  %s${R}: " "$prompt" >/dev/tty
-    IFS= read -rs var </dev/tty || var=""
-    echo >/dev/tty
-    echo "$var"
+    local prompt="$1"
+    printf "${BOLD}  %s${R}: " "$prompt"
+    IFS= read -rs _REPLY || _REPLY=""
+    echo
 }
 _choose() {
-    # _choose "prompt" opt1 opt2 opt3  → prints chosen index (1-based)
+    # Sets _REPLY to the chosen index (1-based)
     local prompt="$1"; shift; local opts=("$@")
-    { echo -e "\n${BOLD}  $prompt${R}";
-      for i in "${!opts[@]}"; do echo -e "    ${CYN}[$((i+1))]${R} ${opts[$i]}"; done
-    } >/dev/tty
+    echo -e "\n${BOLD}  $prompt${R}"
+    for i in "${!opts[@]}"; do
+        echo -e "    ${CYN}[$((i+1))]${R} ${opts[$i]}"
+    done
     while true; do
-        printf "${BOLD}  Choice [1]:${R} " >/dev/tty
-        IFS= read -r sel </dev/tty || sel=""
-        sel="${sel:-1}"
-        if [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#opts[@]} )); then
-            echo "$sel"; return
+        printf "${BOLD}  Choice [1]:${R} "
+        IFS= read -r _REPLY || _REPLY=""
+        _REPLY="${_REPLY:-1}"
+        if [[ "$_REPLY" =~ ^[0-9]+$ ]] && (( _REPLY >= 1 && _REPLY <= ${#opts[@]} )); then
+            return
         fi
-        echo "  Please enter a number 1–${#opts[@]}." >/dev/tty
+        echo "  Please enter a number 1–${#opts[@]}."
     done
 }
 _confirm() {
-    printf "${BOLD}  $1 [y/N]:${R} " >/dev/tty
-    IFS= read -r ans </dev/tty || ans=""
+    local ans
+    printf "${BOLD}  $1 [y/N]:${R} "
+    IFS= read -r ans || ans=""
     [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
 }
 
@@ -81,7 +86,7 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-clear
+clear 2>/dev/null || true
 echo -e "${BOLD}${CYN}"
 cat <<'BANNER'
   ╔══════════════════════════════════════════════════════╗
@@ -96,7 +101,7 @@ echo "    • Deploy the ot-fortiquarantine container"
 echo "    • Configure all credentials"
 echo "    • Install the 'ot-quarantine' command system-wide"
 echo "    • Set up auto-start on reboot"
-echo "    • Optionally configure FortiManager (group + policies)"
+echo "    • Configure FortiManager (group + policies)"
 echo
 
 # ── Step 1: Docker ────────────────────────────────────────────────────────────
@@ -168,26 +173,33 @@ cp -r "$SOURCE_DIR/." "$INSTALL_DIR/"
 _ok "Files installed to $INSTALL_DIR"
 
 # ── Step 3: Configuration ─────────────────────────────────────────────────────
-_hdr "Step 3 — Configuration  (9 questions)"
-echo "  Answer each question. Press Enter to accept the value shown in [brackets]."
+_hdr "Step 3 — Configuration"
+echo "  Answer each question — all fields are required."
+echo "  Press Enter to accept the value shown in [brackets]."
+echo "  The installer verifies each connection before moving on."
 
 # 1 ── OT Security URL ─────────────────────────────────────────────────────────
 if [[ "$ON_ICP" == "true" ]]; then
     OT_URL="https://localhost"
     _ok "Detected: running on the Tenable OT Security appliance — using https://localhost"
 else
-    _field "Tenable OT Security — Appliance URL  [1/9]" \
+    _field "Tenable OT Security — Appliance URL  [1/12]" \
         "The URL of your Tenable OT Security appliance — the same address you open in a browser to log in." \
         "Example: https://10.0.0.222"
-    OT_URL=$(_ask "Appliance URL" "https://10.0.0.222")
+    while true; do
+        _ask "Appliance URL" "https://10.0.0.222"; OT_URL="${_REPLY%/}"
+        [[ -z "$OT_URL" ]] && { _warn "URL cannot be empty."; continue; }
+        break
+    done
 fi
 
 # 2 ── OT Security API key ─────────────────────────────────────────────────────
-_field "Tenable OT Security — API Key  [2/9]" \
-    "The API key the tool uses to query findings. Input is hidden." \
+_field "Tenable OT Security — API Key  [2/12]" \
+    "The API key the tool uses to query findings. Paste or type it — input is visible so you can verify it." \
     "Where to find it: OT Security web UI → Settings → API Keys → Create key"
 while true; do
-    OT_API_KEY=$(_ask_secret "API key")
+    _ask "API key" ""; OT_API_KEY="$_REPLY"
+    OT_API_KEY="${OT_API_KEY//[[:space:]]/}"
     if [[ -z "$OT_API_KEY" ]]; then
         _warn "API key cannot be empty. Please try again."
         continue
@@ -197,7 +209,7 @@ while true; do
         -X POST "${OT_URL}/graphql" \
         -H "Content-Type: application/json" \
         -H "X-APIKeys: key=${OT_API_KEY}" \
-        -d '{"query":"{ sites { id } }"}' 2>/dev/null || echo "000")
+        -d '{"query":"{ policyFindings(first: 1) { nodes { id } } }"}' 2>/dev/null || echo "000")
     if [[ "$HTTP_CODE" == "200" ]]; then
         _ok "API key verified successfully."
         break
@@ -211,34 +223,115 @@ while true; do
 done
 
 # 3 ── FortiManager URL ────────────────────────────────────────────────────────
-_field "FortiManager — URL  [3/9]" \
+_field "FortiManager — URL  [3/12]" \
     "The URL of your FortiManager — the same address you open in a browser to log in." \
     "Example: https://10.0.0.200"
-FMG_URL=$(_ask "FortiManager URL" "https://10.0.0.200")
+while true; do
+    _ask "FortiManager URL" "https://10.0.0.200"; FMG_URL="${_REPLY%/}"
+    if [[ -z "$FMG_URL" ]]; then _warn "FortiManager URL cannot be empty."; continue; fi
+    _info "Checking FortiManager is reachable at ${FMG_URL}…"
+    HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
+        "${FMG_URL}/jsonrpc" 2>/dev/null || echo "000")
+    if [[ "$HTTP_CODE" != "000" ]]; then
+        _ok "FortiManager is reachable."
+        break
+    fi
+    _warn "Could not reach ${FMG_URL} — check the URL or network. Re-enter to try again."
+done
 
 # 4 ── FortiManager credentials ───────────────────────────────────────────────
-_field "FortiManager — Admin Username  [4/9]" \
+_field "FortiManager — Admin Username  [4/12]" \
     "The admin account the tool will use to manage address objects and push policies."
-FMG_USERNAME=$(_ask "Username" "admin")
+while true; do
+    _ask "Username" "admin"; FMG_USERNAME="$_REPLY"
+    [[ -z "$FMG_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
+    break
+done
 
-_field "FortiManager — Admin Password  [5/9]" \
+_field "FortiManager — Admin Password  [5/12]" \
     "Password for the FortiManager admin account above. Input is hidden."
-FMG_PASSWORD=$(_ask_secret "Password")
+FMG_SESSION=""
+while true; do
+    _ask_secret "Password"; FMG_PASSWORD="$_REPLY"
+    if [[ -z "$FMG_PASSWORD" ]]; then _warn "Password cannot be empty."; continue; fi
+    _info "Verifying FortiManager credentials…"
+    FMG_LOGIN_RESP=$(curl -sk --max-time 10 \
+        -X POST "${FMG_URL}/jsonrpc" \
+        -H "Content-Type: application/json" \
+        -d "{\"id\":1,\"method\":\"exec\",\"params\":[{\"url\":\"/sys/login/user\",\"data\":{\"user\":\"${FMG_USERNAME}\",\"passwd\":\"${FMG_PASSWORD}\"}}]}" \
+        2>/dev/null || echo "")
+    if echo "$FMG_LOGIN_RESP" | grep -q '"code":0'; then
+        _ok "FortiManager credentials verified."
+        FMG_SESSION=$(echo "$FMG_LOGIN_RESP" | grep -o '"session":"[^"]*"' | cut -d'"' -f4 || true)
+        break
+    elif echo "$FMG_LOGIN_RESP" | grep -qE '"code":-6|"code": -6'; then
+        _warn "Login failed — invalid username or password. Please try again."
+    elif [[ -z "$FMG_LOGIN_RESP" ]]; then
+        _warn "No response from FortiManager — check URL or network."
+    else
+        _warn "Unexpected response from FortiManager. Check credentials and try again."
+    fi
+done
 
 # 5 ── FortiManager ADOM ───────────────────────────────────────────────────────
-_field "FortiManager — ADOM  [6/9]" \
+_field "FortiManager — ADOM  [6/12]" \
     "Administrative Domain that manages your FortiGate(s). Most deployments use 'root'." \
     "Where to find it: in FortiManager, the ADOM name appears in the top-left dropdown menu."
-FMG_ADOM=$(_ask "ADOM name" "root")
+while true; do
+    _ask "ADOM name" "root"; FMG_ADOM="$_REPLY"
+    [[ -z "$FMG_ADOM" ]] && { _warn "ADOM name cannot be empty."; continue; }
+    break
+done
 
-# 6 ── Quarantine group ────────────────────────────────────────────────────────
-_field "FortiManager — Quarantine Group Name  [7/9]" \
+# 6 ── FortiManager — FortiGate device name ────────────────────────────────────
+_field "FortiManager — FortiGate Device Name  [7/12]" \
+    "The name of your FortiGate as it appears in FortiManager's Device Manager list." \
+    "Where to find it: FortiManager → Device Manager → 'Device Name' column."
+
+# Try to auto-discover registered devices
+if [[ -n "$FMG_SESSION" ]]; then
+    _info "Querying FortiManager for registered FortiGate devices…"
+    DEVICE_RESP=$(curl -sk --max-time 10 \
+        -X POST "${FMG_URL}/jsonrpc" \
+        -H "Content-Type: application/json" \
+        -d "{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/dvmdb/adom/${FMG_ADOM}/device\"}],\"session\":\"${FMG_SESSION}\"}" \
+        2>/dev/null || echo "")
+    # Extract device names (works with or without jq)
+    if command -v jq &>/dev/null; then
+        DEVICE_NAMES=$(echo "$DEVICE_RESP" | jq -r '.result[0].data[]?.name // empty' 2>/dev/null | sort || true)
+    else
+        DEVICE_NAMES=$(echo "$DEVICE_RESP" | grep -o '"name":"[^"]*"' | cut -d'"' -f4 | grep -v "^$" | sort -u || true)
+    fi
+    if [[ -n "$DEVICE_NAMES" ]]; then
+        echo "  Registered FortiGate devices in ADOM '${FMG_ADOM}':"
+        while IFS= read -r name; do echo -e "    ${CYN}•${R} $name"; done <<< "$DEVICE_NAMES"
+    else
+        _warn "Could not retrieve device list — enter the name manually."
+    fi
+fi
+
+while true; do
+    _ask "Device name" ""; FMG_DEVICE_NAME="$_REPLY"
+    if [[ -z "$FMG_DEVICE_NAME" ]]; then
+        _warn "Device name cannot be empty."
+        echo -e "  ${DIM}Find it in FortiManager → Device Manager → 'Device Name' column.${R}"
+        continue
+    fi
+    break
+done
+
+# 7 ── Quarantine group ────────────────────────────────────────────────────────
+_field "FortiManager — Quarantine Group Name  [8/12]" \
     "Name of the address group in FortiManager that holds quarantined devices." \
     "The installer will create this group and the deny policies automatically in Step 8."
-FMG_QUARANTINE_GROUP=$(_ask "Group name" "OT-Quarantine")
+while true; do
+    _ask "Group name" "OT-Quarantine"; FMG_QUARANTINE_GROUP="$_REPLY"
+    [[ -z "$FMG_QUARANTINE_GROUP" ]] && { _warn "Group name cannot be empty."; continue; }
+    break
+done
 
-# 7 ── Auto-push ───────────────────────────────────────────────────────────────
-_field "FortiManager — Auto-push Policy  [8/9]" \
+# 8 ── Auto-push ───────────────────────────────────────────────────────────────
+_field "FortiManager — Auto-push Policy  [9/12]" \
     "If enabled, the firewall policy is pushed to the FortiGate automatically after every" \
     "quarantine or release. If disabled, you must push the policy manually in FortiManager."
 if _confirm "Automatically push policy to firewall after quarantine/release?"; then
@@ -249,31 +342,42 @@ else
     _warn "Auto-push disabled — remember to push policy manually after each quarantine/release."
 fi
 
-# 8 ── FortiGate direct access ─────────────────────────────────────────────────
-_field "FortiGate — Direct Access  [9/9]  (recommended)" \
-    "Direct access lets the tool create address objects on the firewall immediately," \
-    "without waiting for FortiManager to sync. Recommended for instant quarantine effect."
-if _confirm "Configure direct FortiGate access?"; then
-    _field "FortiGate — URL" \
-        "The URL of the FortiGate firewall itself (not FortiManager)." \
-        "Example: https://10.0.0.1"
-    FGT_URL=$(_ask "FortiGate URL" "https://10.0.0.1")
-    _field "FortiGate — Admin Username" \
-        "The admin account on the FortiGate. Can be the same as FortiManager or separate."
-    FGT_USERNAME=$(_ask "Username" "admin")
-    _field "FortiGate — Admin Password" \
-        "Password for the FortiGate admin account above. Input is hidden."
-    FGT_PASSWORD=$(_ask_secret "Password")
-else
-    FGT_URL=""
-    FGT_USERNAME="admin"
-    FGT_PASSWORD=""
-    _warn "Skipped — quarantine will rely on FortiManager sync only (slower)."
-fi
+# 9 ── FortiGate direct access — REQUIRED ─────────────────────────────────────
+_field "FortiGate — URL  [10/12]" \
+    "The URL of the FortiGate firewall itself (not FortiManager). Required for instant quarantine." \
+    "Example: https://10.0.0.1"
+while true; do
+    _ask "FortiGate URL" "https://10.0.0.1"; FGT_URL="${_REPLY%/}"
+    if [[ -z "$FGT_URL" ]]; then _warn "FortiGate URL cannot be empty."; continue; fi
+    _info "Checking FortiGate is reachable at ${FGT_URL}…"
+    HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
+        "${FGT_URL}/" 2>/dev/null || echo "000")
+    if [[ "$HTTP_CODE" != "000" ]]; then
+        _ok "FortiGate is reachable."
+        break
+    fi
+    _warn "Could not reach ${FGT_URL} — check the URL or network. Re-enter to try again."
+done
 
-# 9 ── TLS verification ────────────────────────────────────────────────────────
+_field "FortiGate — Admin Username  [11/12]" \
+    "The admin account on the FortiGate. Can be the same as FortiManager or separate."
+while true; do
+    _ask "Username" "admin"; FGT_USERNAME="$_REPLY"
+    [[ -z "$FGT_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
+    break
+done
+
+_field "FortiGate — Admin Password  [12/12]" \
+    "Password for the FortiGate admin account above. Input is hidden."
+while true; do
+    _ask_secret "Password"; FGT_PASSWORD="$_REPLY"
+    [[ -z "$FGT_PASSWORD" ]] && { _warn "Password cannot be empty."; continue; }
+    break
+done
+
+# ── TLS verification ──────────────────────────────────────────────────────────
 _field "TLS Certificate Verification" \
-    "Should the tool verify the TLS certificate of FortiManager and FortiGate?" \
+    "Should the tool verify TLS certificates of FortiManager and FortiGate?" \
     "→ Yes: only if they use a certificate from a trusted CA.  → No: for self-signed certs (standard in OT labs)."
 if _confirm "Verify TLS certificates?"; then
     TLS_VERIFY="true"
@@ -283,7 +387,7 @@ else
     _warn "TLS verification disabled — self-signed certificates accepted."
 fi
 
-# 10 ── Syslog ─────────────────────────────────────────────────────────────────
+# ── Syslog ────────────────────────────────────────────────────────────────────
 _field "Syslog / SIEM Forwarding  (optional)" \
     "Send quarantine and release events to a central syslog server or SIEM in real time." \
     "Events are tagged 'ot-quarantine', facility LOCAL0, in key=value format."
@@ -293,14 +397,14 @@ SYSLOG_PROTO="udp"
 if _confirm "Forward audit events to a syslog server?"; then
     _field "Syslog — Server Address" \
         "IP address or hostname of your syslog server or SIEM collector."
-    SYSLOG_HOST=$(_ask "Syslog server" "")
+    _ask "Syslog server" ""; SYSLOG_HOST="$_REPLY"
     _field "Syslog — Port" \
         "UDP/TCP port the syslog server listens on. Standard is 514."
-    SYSLOG_PORT=$(_ask "Port" "514")
+    _ask "Port" "514"; SYSLOG_PORT="$_REPLY"
     _field "Syslog — Protocol" \
         "UDP is standard and works with all syslog servers. TCP gives reliable delivery but requires syslog-ng or rsyslog."
-    PROTO_CHOICE=$(_choose "Protocol" "UDP — standard, works everywhere" "TCP — reliable delivery (syslog-ng / rsyslog)")
-    [[ "$PROTO_CHOICE" == "2" ]] && SYSLOG_PROTO="tcp" || SYSLOG_PROTO="udp"
+    _choose "Protocol" "UDP — standard, works everywhere" "TCP — reliable delivery (syslog-ng / rsyslog)"
+    [[ "$_REPLY" == "2" ]] && SYSLOG_PROTO="tcp" || SYSLOG_PROTO="udp"
     _ok "Syslog configured: ${SYSLOG_HOST}:${SYSLOG_PORT}/${SYSLOG_PROTO^^}"
 else
     _info "Syslog disabled — audit events written to local log file only."
@@ -325,7 +429,7 @@ FMG_PASSWORD=${FMG_PASSWORD}
 FMG_ADOM=${FMG_ADOM}
 FMG_QUARANTINE_GROUP=${FMG_QUARANTINE_GROUP}
 FMG_AUTO_INSTALL=${FMG_AUTO_INSTALL}
-FMG_DEVICE_NAME=
+FMG_DEVICE_NAME=${FMG_DEVICE_NAME}
 
 FGT_URL=${FGT_URL}
 FGT_USERNAME=${FGT_USERNAME}
@@ -339,7 +443,8 @@ SYSLOG_PORT=${SYSLOG_PORT}
 SYSLOG_PROTO=${SYSLOG_PROTO}
 EOF
 
-chmod 600 "$CONFIG_FILE"
+chown root:docker "$CONFIG_FILE" 2>/dev/null || true
+chmod 640 "$CONFIG_FILE"
 _ok "Config written to $CONFIG_FILE"
 
 # ── Step 5: docker-compose.yml ────────────────────────────────────────────────
@@ -354,8 +459,9 @@ services:
     stdin_open: true
     tty: true
     restart: unless-stopped
+    env_file:
+      - ./config.env
     volumes:
-      - ./config.env:/app/.env:ro
       - ./logs:/app/logs
     network_mode: host
     entrypoint: ["sh", "-c", "echo 'ot-quarantine ready.' && tail -f /dev/null"]
@@ -372,10 +478,10 @@ _hdr "Step 6 — Installing command"
 
 cat > "/usr/local/bin/$CMD_NAME" <<'EOF'
 #!/usr/bin/env bash
-# ot-quarantine wrapper — executes inside the Docker container
-exec docker exec -it ot-quarantine python3 quarantine.py "$@"
+[ -t 0 ] && IT="-it" || IT="-i"
+exec docker exec $IT ot-quarantine python3 quarantine.py "$@"
 EOF
-chmod +x "/usr/local/bin/$CMD_NAME"
+chmod 755 "/usr/local/bin/$CMD_NAME"
 _ok "Command installed: /usr/local/bin/$CMD_NAME"
 
 # ── Step 7: Systemd service ───────────────────────────────────────────────────
@@ -407,19 +513,22 @@ _ok "Systemd service enabled — container will start automatically on reboot."
 # ── Step 8: FortiManager setup ────────────────────────────────────────────────
 _hdr "Step 8 — FortiManager setup"
 echo
-FM_CHOICE=$(_choose "Configure FortiManager now?" \
+_choose "Configure FortiManager now?" \
     "Full setup — create quarantine group + deny policies (recommended)" \
     "Group only — create address group, I'll add policies manually in FM" \
-    "Skip — FortiManager is already configured")
+    "Skip — FortiManager is already configured"
+FM_CHOICE="$_REPLY"
 
 case "$FM_CHOICE" in
     1)
         _info "Running full FortiManager setup…"
-        docker exec ot-quarantine python3 quarantine.py --setup-fm
+        docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm \
+            || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm' manually once credentials are confirmed."
         ;;
     2)
         _info "Creating address group only…"
-        docker exec ot-quarantine python3 quarantine.py --setup-fm --fm-setup=group
+        docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm --fm-setup=group \
+            || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm --fm-setup=group' manually."
         ;;
     3)
         _info "Skipping FortiManager setup."
