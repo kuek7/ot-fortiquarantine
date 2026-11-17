@@ -5,12 +5,19 @@ ot-fortiquarantine — Quarantine an OT asset on Fortinet infrastructure
 
 Usage:
     python quarantine.py [FINDING_ID]
+    python quarantine.py --release [IP]
     python quarantine.py --list-sites
-    python quarantine.py --create-group
+    python quarantine.py --setup-fm      (FortiManager mode: create group + policies)
+    python quarantine.py --setup-fw      (FortiGate mode: create address group)
     python quarantine.py --config /path/to/.env FINDING_ID
 
 Environment variables (or .env file):
     See config.example.env for the full list.
+
+Mode is detected automatically:
+    FMG_URL set → FortiManager mode (all operations via FortiManager)
+    FGT_URL set, FMG_URL empty → FortiGate-direct mode (all operations via FortiGate REST API)
+
 No external dependencies — uses only Python standard library.
 """
 from __future__ import annotations
@@ -33,7 +40,6 @@ def _load_dotenv(path: Path) -> None:
                 key, _, val = line.partition("=")
                 key = key.strip()
                 val = val.strip().strip('"').strip("'")
-                # Always set — overrides Docker ENV defaults (which are all empty strings)
                 os.environ[key] = val
     except OSError:
         pass
@@ -46,7 +52,8 @@ for _env_path in [_script_dir / ".env", Path(".env")]:
 
 from lib.models import Asset, Finding
 from lib.tenable_ot import TenableOTClient, TenableOTError
-from lib.fortimanager import FortiManagerClient, FortiManagerError, FortiGateClient, FortiGateError
+from lib.fortimanager import FortiManagerClient, FortiManagerError
+from lib.fortigate import FortiGateClient, FortiGateError
 
 
 # ── Config helpers ────────────────────────────────────────────────────────────
@@ -63,6 +70,14 @@ def _get(key: str, default: str = "") -> str:
 
 def _bool(key: str, default: bool = False) -> bool:
     return _get(key, "true" if default else "false").lower() in ("1", "true", "yes", "on")
+
+def _get_mode() -> str:
+    """Return 'fmg' if FortiManager is configured, 'fgt' for FortiGate-direct, '' if neither."""
+    if _get("FMG_URL"):
+        return "fmg"
+    if _get("FGT_URL"):
+        return "fgt"
+    return ""
 
 
 # ── Terminal helpers (no rich — plain ANSI) ───────────────────────────────────
@@ -156,7 +171,6 @@ def _setup_logging(log_file: str, verbose: bool) -> None:
             sh.setFormatter(logging.Formatter("ot-quarantine: %(message)s"))
             handlers.append(sh)
         except OSError as exc:
-            # Non-fatal — continue without syslog if host is unreachable at startup
             print(f"  Warning: syslog setup failed ({syslog_host}:{syslog_port}): {exc}", file=sys.stderr)
     if handlers:
         logging.basicConfig(level=logging.DEBUG, handlers=handlers)
@@ -203,14 +217,6 @@ def _show_recommendation(asset: Asset, role: str, reasoning: str) -> None:
     ]
     _box("Quarantine Recommendation", lines, _GRN)
 
-def _show_success(ip: str, group: str, fmg_url: str) -> None:
-    lines = [
-        f"IP address  : {_c(ip, _BOLD)}",
-        f"Group       : {_c(group, _BOLD)}",
-        f"FortiManager: {fmg_url}",
-    ]
-    _box("Quarantine Applied", lines, _GRN)
-
 
 # ── Subcommands ───────────────────────────────────────────────────────────────
 
@@ -234,11 +240,10 @@ def cmd_list_sites(args) -> None:
 
 
 def cmd_setup_fm(args) -> None:
-    """Create quarantine group + deny policies in FortiManager."""
+    """Create quarantine group + deny policies in FortiManager (FMG mode)."""
     group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
     print(f"\nConfiguring FortiManager for quarantine group {_c(group_name, _BOLD)}…\n")
     with _build_fmg_client() as fmg:
-        # 1. Address group
         existing = fmg.get_address_group(group_name)
         if existing:
             print(f"  {_c('✓', _GRN)} Address group {group_name!r} already exists.")
@@ -246,7 +251,6 @@ def cmd_setup_fm(args) -> None:
             fmg.create_address_group(group_name)
             print(f"  {_c('✓', _GRN)} Address group {group_name!r} created.")
 
-        # 2. Policies
         setup = getattr(args, "fm_setup", "policies")
         if setup == "group":
             print(f"\n  Skipping policy creation (--fm-setup=group).")
@@ -277,23 +281,48 @@ def cmd_setup_fm(args) -> None:
     _ok("FortiManager setup complete.")
 
 
-def cmd_create_group(args) -> None:
+def cmd_setup_fw(args) -> None:
+    """Create quarantine address group directly on FortiGate (FGT mode)."""
     group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
-    print(f"Creating address group {group_name!r} in FortiManager…")
-    with _build_fmg_client() as fmg:
-        existing = fmg.get_address_group(group_name)
-        if existing:
-            print(f"Group {group_name!r} already exists — nothing to do.")
-            return
-        fmg.create_address_group(group_name, "OT quarantine group — managed by ot-fortiquarantine")
-    _ok(f"Group {group_name!r} created.")
-    print(
-        f"Next steps:\n"
-        f"  1. In FortiManager, create a firewall policy that DENIES all traffic\n"
-        f"     from/to the '{group_name}' group.\n"
-        f"  2. Place it at the top of your policy package.\n"
-        f"  3. Install the policy to all managed firewalls."
-    )
+    print(f"\nConfiguring FortiGate for quarantine group {_c(group_name, _BOLD)}…\n")
+    fgt = _build_fgt_client()
+    existing = fgt.get_addrgrp(group_name)
+    if existing:
+        print(f"  {_c('✓', _GRN)} Address group {group_name!r} already exists on FortiGate.")
+    else:
+        fgt.ensure_addrgrp(group_name, "OT quarantine group — managed by ot-fortiquarantine")
+        print(f"  {_c('✓', _GRN)} Address group {group_name!r} created on FortiGate.")
+
+    print()
+    print(f"  {_c('⚠', _YLW)}  Next steps in FortiGate:")
+    print(f"     1. Create a firewall policy DENYING all traffic from {group_name!r} (outbound)")
+    print(f"     2. Create a firewall policy DENYING all traffic to {group_name!r} (inbound)")
+    print(f"     3. Place both policies at the TOP of the firewall policy list")
+    _ok("FortiGate setup complete.")
+
+
+def cmd_create_group(args) -> None:
+    """Alias: create address group only (no policies)."""
+    mode = _get_mode()
+    if mode == "fmg":
+        group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
+        print(f"Creating address group {group_name!r} in FortiManager…")
+        with _build_fmg_client() as fmg:
+            existing = fmg.get_address_group(group_name)
+            if existing:
+                print(f"Group {group_name!r} already exists — nothing to do.")
+                return
+            fmg.create_address_group(group_name, "OT quarantine group — managed by ot-fortiquarantine")
+        _ok(f"Group {group_name!r} created.")
+    elif mode == "fgt":
+        group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
+        print(f"Creating address group {group_name!r} on FortiGate…")
+        fgt = _build_fgt_client()
+        fgt.ensure_addrgrp(group_name, "OT quarantine group — managed by ot-fortiquarantine")
+        _ok(f"Group {group_name!r} created.")
+    else:
+        _error("No quarantine backend configured. Set FMG_URL or FGT_URL in .env.")
+        sys.exit(1)
 
 
 def cmd_events(args) -> None:
@@ -342,7 +371,19 @@ def cmd_release(args) -> None:
     """
     ip = args.release  # None when called with no value
     group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
+    mode = _get_mode()
 
+    if not mode:
+        _error("No quarantine backend configured. Set FMG_URL or FGT_URL in .env.")
+        sys.exit(1)
+
+    if mode == "fmg":
+        _cmd_release_fmg(ip, group_name)
+    else:
+        _cmd_release_fgt(ip, group_name)
+
+
+def _cmd_release_fmg(ip, group_name) -> None:
     if not ip:
         print(f"\nFetching quarantine group {_c(group_name, _BOLD)}…")
         with _build_fmg_client() as fmg:
@@ -390,9 +431,8 @@ def cmd_release(args) -> None:
     print(f"\nReleasing {_c(ip, _BOLD, _YLW)} from group {_c(group_name, _BOLD)}…")
     if not _confirm(f"Remove {ip} from {group_name} and reinstall policy?"):
         print("Aborted."); sys.exit(0)
-    fgt = _build_fgt_client()
     with _build_fmg_client() as fmg:
-        result = fmg.remove_from_quarantine_group(ip, group_name, fgt=fgt)
+        result = fmg.remove_from_quarantine_group(ip, group_name)
         if result["status"] == "not_member":
             print(f"\n{_c('i', _YLW)} {ip} is not in {group_name!r} — nothing to do.")
             sys.exit(0)
@@ -403,13 +443,63 @@ def cmd_release(args) -> None:
         )
         _do_auto_install(fmg)
     _box("Released", [f"IP address : {_c(ip, _BOLD)}", f"Group      : {group_name}",
-                      "Policy reinstalled on all managed firewalls."], _YLW)
+                      "Policy reinstalled on managed FortiGate."], _YLW)
+
+
+def _cmd_release_fgt(ip, group_name) -> None:
+    fgt = _build_fgt_client()
+    if not ip:
+        print(f"\nFetching quarantine group {_c(group_name, _BOLD)} from FortiGate…")
+        members = fgt.list_addrgrp_members(group_name)
+        if not members:
+            print(f"\n{_c('i', _YLW)} No devices currently in {group_name!r}.")
+            return
+
+        print(f"\n  {'#':<4} {'Object name':<35} {'IP'}")
+        print(f"  {'─'*4} {'─'*35} {'─'*18}")
+        for i, m in enumerate(members, 1):
+            print(f"  [{i:<2}] {m['name']:<35} {m['ip']}")
+        print()
+
+        while True:
+            raw = _prompt(f"Select device to release (1-{len(members)}, q=quit)")
+            if raw.lower() in ("q", "quit", ""):
+                sys.exit(0)
+            try:
+                idx = int(raw) - 1
+                if 0 <= idx < len(members):
+                    ip = members[idx]["ip"]
+                    if ip in ("—", "", None):
+                        ip = _prompt("Could not auto-detect IP. Enter IP address")
+                    break
+            except ValueError:
+                pass
+            print(f"  Enter a number 1-{len(members)} or q.")
+
+    print(f"\nReleasing {_c(ip, _BOLD, _YLW)} from group {_c(group_name, _BOLD)}…")
+    if not _confirm(f"Remove {ip} from {group_name}?"):
+        print("Aborted."); sys.exit(0)
+    try:
+        result = fgt.remove_from_addrgrp(ip, group_name)
+    except FortiGateError as exc:
+        _error(str(exc)); sys.exit(1)
+    if result["status"] == "not_member":
+        print(f"\n{_c('i', _YLW)} {ip} is not in {group_name!r} — nothing to do.")
+        sys.exit(0)
+    logging.getLogger(__name__).info(
+        "RELEASE: ip=%s group=%s result=%s objects=%s",
+        ip, group_name, result["status"], result.get("objects", []),
+    )
+    _box("Released", [
+        f"IP address : {_c(ip, _BOLD)}",
+        f"Group      : {group_name}",
+        f"FortiGate  : {_get('FGT_URL')}",
+    ], _YLW)
 
 
 def cmd_quarantine(args) -> None:
     finding_id = args.finding_id
 
-    # No ID given → show event browser
     if not finding_id:
         finding_id = cmd_events(args)
         if not finding_id:
@@ -474,42 +564,33 @@ def cmd_quarantine(args) -> None:
     else:
         _error(f"Asset {quarantine_asset.name!r} has no IP address."); sys.exit(1)
 
-    # ── 7. Choose quarantine method ────────────────────────────────────────────
-    methods = []
-    if _get("FMG_URL"):
-        methods.append(("FortiManager", "add to quarantine address group"))
-    if _get("FNC_URL"):
-        methods.append(("FortiNAC", "endpoint quarantine"))
-    if not methods:
-        _error("No quarantine backend configured. Set FMG_URL and/or FNC_URL in .env.")
+    # ── 7. Validate mode ──────────────────────────────────────────────────────
+    mode = _get_mode()
+    if not mode:
+        _error("No quarantine backend configured. Set FMG_URL or FGT_URL in .env.")
         sys.exit(1)
 
-    if len(methods) == 1:
-        method = methods[0][0].lower().replace("forti", "f")
-        method = "fmg" if "manager" in methods[0][0].lower() else "fnc"
-    else:
-        idx = _choose("Quarantine method:", methods)
-        method = "fmg" if "manager" in methods[idx][0].lower() else "fnc"
+    group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
+    backend_label = "FortiManager" if mode == "fmg" else "FortiGate"
 
     # ── 8. Final confirmation ─────────────────────────────────────────────────
-    group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
     print(
         f"\n{_BOLD}Summary{_RESET}\n"
         f"  Asset     : {quarantine_asset.display_name}\n"
         f"  IP address: {_c(ip, _BOLD, _RED)}\n"
-        f"  Method    : {method}\n"
-        + (f"  Group     : {group_name}\n" if method == "fmg" else "")
-        + f"  Finding   : {finding_id}\n"
+        f"  Backend   : {backend_label}\n"
+        f"  Group     : {group_name}\n"
+        f"  Finding   : {finding_id}\n"
     )
 
     if not _confirm("Apply quarantine?"):
         print("Aborted."); sys.exit(0)
 
     # ── 9. Apply ──────────────────────────────────────────────────────────────
-    if method == "fmg":
+    if mode == "fmg":
         _quarantine_via_fmg(ip, quarantine_asset.name, group_name, finding_id)
     else:
-        _error("FortiNAC integration not yet implemented."); sys.exit(1)
+        _quarantine_via_fgt(ip, quarantine_asset.name, group_name, finding_id)
 
 
 def _do_auto_install(fmg) -> None:
@@ -534,10 +615,9 @@ def _do_auto_install(fmg) -> None:
 
 def _quarantine_via_fmg(ip: str, asset_name: str, group_name: str, finding_id: str) -> None:
     print("Connecting to FortiManager…")
-    fgt = _build_fgt_client()
     try:
         with _build_fmg_client() as fmg:
-            result = fmg.add_to_quarantine_group(ip, group_name, asset_name, fgt=fgt)
+            result = fmg.add_to_quarantine_group(ip, group_name, asset_name)
             logging.getLogger(__name__).info(
                 "QUARANTINE: finding=%s ip=%s asset=%s group=%s result=%s",
                 finding_id, ip, asset_name, group_name, result["status"],
@@ -545,26 +625,58 @@ def _quarantine_via_fmg(ip: str, asset_name: str, group_name: str, finding_id: s
             if result["status"] == "already_member":
                 print(f"\n{_c('ℹ', _YLW)} {ip} is already in group {group_name!r} — no change needed.")
                 return
-            _show_success(ip, group_name, _get("FMG_URL"))
+            _box("Quarantine Applied", [
+                f"IP address  : {_c(ip, _BOLD)}",
+                f"Group       : {_c(group_name, _BOLD)}",
+                f"FortiManager: {_get('FMG_URL')}",
+            ], _GRN)
             _do_auto_install(fmg)
-    except (FortiManagerError, FortiGateError) as exc:
+    except FortiManagerError as exc:
         _error(str(exc))
         sys.exit(1)
 
-    # Offer to resolve the finding in OT Security after a successful quarantine
-    if finding_id:
-        print()
-        ans = input(f"  Resolve this finding in Tenable OT Security? [y/N] ").strip().lower()
-        if ans in ("y", "yes"):
-            try:
-                ot = _build_ot_client()
-                ok = ot.resolve_finding(finding_id)
-                if ok:
-                    _ok("Finding resolved in Tenable OT Security.")
-                else:
-                    print(f"  {_c('!', _YLW)} Could not resolve finding — the appliance may not support this operation.")
-            except Exception as exc:
-                print(f"  {_c('!', _YLW)} Could not resolve finding: {exc}")
+    _offer_resolve_finding(finding_id)
+
+
+def _quarantine_via_fgt(ip: str, asset_name: str, group_name: str, finding_id: str) -> None:
+    print("Connecting to FortiGate…")
+    fgt = _build_fgt_client()
+    try:
+        result = fgt.add_to_addrgrp(ip, group_name, asset_name)
+    except FortiGateError as exc:
+        _error(str(exc)); sys.exit(1)
+
+    logging.getLogger(__name__).info(
+        "QUARANTINE: finding=%s ip=%s asset=%s group=%s result=%s",
+        finding_id, ip, asset_name, group_name, result["status"],
+    )
+    if result["status"] == "already_member":
+        print(f"\n{_c('ℹ', _YLW)} {ip} is already in group {group_name!r} — no change needed.")
+        return
+    _box("Quarantine Applied", [
+        f"IP address : {_c(ip, _BOLD)}",
+        f"Group      : {_c(group_name, _BOLD)}",
+        f"FortiGate  : {_get('FGT_URL')}",
+    ], _GRN)
+
+    _offer_resolve_finding(finding_id)
+
+
+def _offer_resolve_finding(finding_id: str) -> None:
+    if not finding_id:
+        return
+    print()
+    ans = input(f"  Resolve this finding in Tenable OT Security? [y/N] ").strip().lower()
+    if ans in ("y", "yes"):
+        try:
+            ot = _build_ot_client()
+            ok = ot.resolve_finding(finding_id)
+            if ok:
+                _ok("Finding resolved in Tenable OT Security.")
+            else:
+                print(f"  {_c('!', _YLW)} Could not resolve finding — the appliance may not support this operation.")
+        except Exception as exc:
+            print(f"  {_c('!', _YLW)} Could not resolve finding: {exc}")
 
 
 # ── Client factories ──────────────────────────────────────────────────────────
@@ -592,22 +704,14 @@ def _build_fmg_client() -> FortiManagerClient:
         _error(str(exc)); sys.exit(1)
 
 
-def _build_fgt_client() -> Optional[FortiGateClient]:
-    """Build a direct FortiGate client for pushing address objects.
-    Returns None if FGT_URL is not configured (graceful degradation)."""
-    url = _get("FGT_URL") or _get("FMG_URL", "").replace(":443", "").replace("/jsonrpc", "")
-    # Try to derive FortiGate URL from FGT_URL env var; fall back to FMG URL heuristic
-    fgt_url = _get("FGT_URL")
-    if not fgt_url:
-        return None
-    username = _get("FGT_USERNAME") or _get("FMG_USERNAME", "admin")
-    password = _get("FGT_PASSWORD") or _get("FMG_PASSWORD", "")
+def _build_fgt_client() -> FortiGateClient:
+    url = _require("FGT_URL", "FortiGate URL")
+    username = _require("FGT_USERNAME", "FortiGate username")
+    password = _require("FGT_PASSWORD", "FortiGate password")
     try:
-        return FortiGateClient(url=fgt_url, username=username, password=password)
-    except (FortiGateError, Exception) as exc:
-        # Non-fatal: log and continue without direct push
-        logging.getLogger(__name__).warning("FortiGate direct client failed: %s", exc)
-        return None
+        return FortiGateClient(url=url, username=username, password=password)
+    except FortiGateError as exc:
+        _error(str(exc)); sys.exit(1)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -616,10 +720,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         prog="ot-quarantine",
         description=(
-            "Quarantine an OT asset via Tenable OT Security → FortiManager\n\n"
+            "Quarantine an OT asset via Tenable OT Security → Fortinet\n\n"
             "  ot-quarantine                    # browse recent events\n"
             "  ot-quarantine <FINDING_ID>       # quarantine by finding ID\n"
-            "  ot-quarantine --release <IP>     # remove IP from quarantine\n"
+            "  ot-quarantine --release [IP]     # remove IP from quarantine\n"
+            "  ot-quarantine --setup-fm         # (FMG mode) create group + policies\n"
+            "  ot-quarantine --setup-fw         # (FGT mode) create address group\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -634,11 +740,13 @@ def main() -> None:
     parser.add_argument("--list-sites", action="store_true",
                         help="List available OT Security sites and exit")
     parser.add_argument("--create-group", action="store_true",
-                        help="Create the quarantine address group in FortiManager and exit")
+                        help="Create the quarantine address group (works in both modes)")
     parser.add_argument("--setup-fm", action="store_true",
-                        help="Create quarantine group + deny policies in FortiManager")
+                        help="(FortiManager mode) Create quarantine group + deny policies")
     parser.add_argument("--fm-setup", choices=["group", "policies"], default="policies",
-                        help="With --setup-fm: 'group' creates only the address group, 'policies' also creates deny policies (default)")
+                        help="With --setup-fm: 'group' only, or 'policies' (default)")
+    parser.add_argument("--setup-fw", action="store_true",
+                        help="(FortiGate mode) Create quarantine address group on the firewall")
     parser.add_argument("--config", metavar="FILE",
                         help="Path to .env config file (default: .env in script directory)")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -655,6 +763,8 @@ def main() -> None:
         cmd_list_sites(args)
     elif args.setup_fm:
         cmd_setup_fm(args)
+    elif args.setup_fw:
+        cmd_setup_fw(args)
     elif args.create_group:
         cmd_create_group(args)
     elif args.release is not None:

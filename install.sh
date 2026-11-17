@@ -178,12 +178,29 @@ echo "  Answer each question — required fields are enforced."
 echo "  Press Enter to accept the value shown in [brackets]."
 echo "  The installer verifies each connection before moving on."
 
+# ── Mode selection ────────────────────────────────────────────────────────────
+echo
+_choose "Fortinet integration mode:" \
+    "FortiManager  — single pane of glass, multi-firewall / enterprise  (recommended)" \
+    "FortiGate direct  — single firewall, no FortiManager"
+MODE_CHOICE="$_REPLY"  # 1 = FMG, 2 = FGT
+echo
+
+# Shared defaults
+FMG_URL=""; FMG_USERNAME=""; FMG_PASSWORD=""; FMG_ADOM="root"
+FMG_DEVICE_NAME=""; FMG_QUARANTINE_GROUP="OT-Quarantine"; FMG_AUTO_INSTALL="false"
+FGT_URL=""; FGT_USERNAME="admin"; FGT_PASSWORD=""
+
+# ══════════════════════════════════════════════════════════════════════════════
+# OT Security questions — identical for both modes
+# ══════════════════════════════════════════════════════════════════════════════
+
 # 1 ── OT Security URL ─────────────────────────────────────────────────────────
 if [[ "$ON_ICP" == "true" ]]; then
     OT_URL="https://localhost"
     _ok "Detected: running on the Tenable OT Security appliance — using https://localhost"
 else
-    _field "Tenable OT Security — Appliance URL  [1/12]" \
+    _field "Tenable OT Security — Appliance URL  [1]" \
         "The URL of your Tenable OT Security appliance — the same address you open in a browser to log in." \
         "Example: https://10.0.0.222"
     while true; do
@@ -194,7 +211,7 @@ else
 fi
 
 # 2 ── OT Security API key ─────────────────────────────────────────────────────
-_field "Tenable OT Security — API Key  [2/12]" \
+_field "Tenable OT Security — API Key  [2]" \
     "The API key the tool uses to query findings. Paste or type it — input is visible so you can verify it." \
     "Where to find it: OT Security web UI → Settings → API Keys → Create key"
 while true; do
@@ -222,8 +239,12 @@ while true; do
     fi
 done
 
+# ══════════════════════════════════════════════════════════════════════════════
+if [[ "$MODE_CHOICE" == "1" ]]; then
+# ── Mode 1: FortiManager ──────────────────────────────────────────────────────
+
 # 3 ── FortiManager URL ────────────────────────────────────────────────────────
-_field "FortiManager — URL  [3/12]" \
+_field "FortiManager — URL  [3]" \
     "The URL of your FortiManager — the same address you open in a browser to log in." \
     "Example: https://10.0.0.200"
 while true; do
@@ -240,7 +261,7 @@ while true; do
 done
 
 # 4 ── FortiManager credentials ───────────────────────────────────────────────
-_field "FortiManager — Admin Username  [4/12]" \
+_field "FortiManager — Admin Username  [4]" \
     "The admin account the tool will use to manage address objects and push policies."
 while true; do
     _ask "Username" "admin"; FMG_USERNAME="$_REPLY"
@@ -248,7 +269,7 @@ while true; do
     break
 done
 
-_field "FortiManager — Admin Password  [5/12]" \
+_field "FortiManager — Admin Password  [5]" \
     "Password for the FortiManager admin account above. Input is hidden."
 FMG_SESSION=""
 while true; do
@@ -274,7 +295,7 @@ while true; do
 done
 
 # 5 ── FortiManager ADOM ───────────────────────────────────────────────────────
-_field "FortiManager — ADOM  [6/12]" \
+_field "FortiManager — ADOM  [6]" \
     "Administrative Domain that manages your FortiGate(s). Most deployments use 'root'." \
     "Where to find it: in FortiManager, the ADOM name appears in the top-left dropdown menu."
 while true; do
@@ -283,12 +304,11 @@ while true; do
     break
 done
 
-# 6 ── FortiManager — FortiGate device name ────────────────────────────────────
-_field "FortiManager — FortiGate Device Name  [7/12]" \
+# 6 ── FortiGate device name in FortiManager ───────────────────────────────────
+_field "FortiManager — FortiGate Device Name  [7]" \
     "The name of your FortiGate as it appears in FortiManager's Device Manager list." \
     "Where to find it: FortiManager → Device Manager → 'Device Name' column."
 
-# Try to auto-discover registered devices
 if [[ -n "$FMG_SESSION" ]]; then
     _info "Querying FortiManager for registered FortiGate devices…"
     DEVICE_RESP=$(curl -sk --max-time 10 \
@@ -296,7 +316,6 @@ if [[ -n "$FMG_SESSION" ]]; then
         -H "Content-Type: application/json" \
         -d "{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/dvmdb/adom/${FMG_ADOM}/device\"}],\"session\":\"${FMG_SESSION}\"}" \
         2>/dev/null || echo "")
-    # Extract device names (works with or without jq)
     if command -v jq &>/dev/null; then
         DEVICE_NAMES=$(echo "$DEVICE_RESP" | jq -r '.result[0].data[]?.name // empty' 2>/dev/null | sort || true)
     else
@@ -321,7 +340,7 @@ while true; do
 done
 
 # 7 ── Quarantine group ────────────────────────────────────────────────────────
-_field "FortiManager — Quarantine Group Name  [8/12]" \
+_field "FortiManager — Quarantine Group Name  [8]" \
     "Name of the address group in FortiManager that holds quarantined devices." \
     "The installer will create this group and the deny policies automatically in Step 8."
 while true; do
@@ -331,9 +350,9 @@ while true; do
 done
 
 # 8 ── Auto-push ───────────────────────────────────────────────────────────────
-_field "FortiManager — Auto-push Policy  [9/12]" \
-    "If enabled, the firewall policy is pushed to the FortiGate automatically after every" \
-    "quarantine or release. If disabled, you must push the policy manually in FortiManager."
+_field "FortiManager — Auto-push Policy  [9]" \
+    "If enabled, policy is pushed to the FortiGate automatically after every quarantine/release." \
+    "If disabled, you must push the policy manually in FortiManager."
 if _confirm "Automatically push policy to firewall after quarantine/release?"; then
     FMG_AUTO_INSTALL="true"
     _ok "Auto-push enabled."
@@ -342,58 +361,54 @@ else
     _warn "Auto-push disabled — remember to push policy manually after each quarantine/release."
 fi
 
-# 9 ── FortiGate direct access — optional ─────────────────────────────────────
-_field "FortiGate — Direct Access  [10/12]  (recommended)" \
-    "Direct access pushes the host address object to the FortiGate immediately, so quarantine" \
-    "takes effect in seconds. Without it, quarantine waits for FortiManager to sync (up to a minute)." \
-    "For multi-FortiGate deployments, point this to the FortiGate that manages the OT network segment."
-
-FGT_URL=""
-FGT_USERNAME="admin"
-FGT_PASSWORD=""
-
-if _confirm "Configure direct FortiGate access?"; then
-    _field "FortiGate — URL  [10/12]" \
-        "The URL of the FortiGate firewall itself (not FortiManager)." \
-        "Example: https://10.0.0.1"
-    while true; do
-        _ask "FortiGate URL" "https://10.0.0.1"; FGT_URL="${_REPLY%/}"
-        if [[ -z "$FGT_URL" ]]; then _warn "FortiGate URL cannot be empty."; continue; fi
-        _info "Checking FortiGate is reachable at ${FGT_URL}…"
-        HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
-            "${FGT_URL}/" 2>/dev/null || echo "000")
-        if [[ "$HTTP_CODE" != "000" ]]; then
-            _ok "FortiGate is reachable."
-            break
-        fi
-        _warn "Could not reach ${FGT_URL} — check the URL or network. Re-enter to try again."
-    done
-
-    _field "FortiGate — Admin Username  [11/12]" \
-        "The admin account on the FortiGate. Can be the same as FortiManager or separate."
-    while true; do
-        _ask "Username" "admin"; FGT_USERNAME="$_REPLY"
-        [[ -z "$FGT_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
-        break
-    done
-
-    _field "FortiGate — Admin Password  [12/12]" \
-        "Password for the FortiGate admin account above. Input is hidden."
-    while true; do
-        _ask_secret "Password"; FGT_PASSWORD="$_REPLY"
-        [[ -z "$FGT_PASSWORD" ]] && { _warn "Password cannot be empty."; continue; }
-        break
-    done
 else
-    if [[ "$FMG_AUTO_INSTALL" == "false" ]]; then
-        echo
-        _warn "Important: auto-push is also disabled. Quarantine will NOT take effect until"
-        _warn "you manually push the policy in FortiManager after each operation."
-        echo
-    else
-        _warn "Skipped — quarantine relies on FortiManager auto-push only (~seconds to 1 minute delay)."
+# ── Mode 2: FortiGate direct ──────────────────────────────────────────────────
+
+# 3 ── FortiGate URL ───────────────────────────────────────────────────────────
+_field "FortiGate — URL  [3]" \
+    "The URL of your FortiGate firewall — the same address you open in a browser to log in." \
+    "Example: https://10.0.0.1"
+while true; do
+    _ask "FortiGate URL" "https://10.0.0.1"; FGT_URL="${_REPLY%/}"
+    if [[ -z "$FGT_URL" ]]; then _warn "FortiGate URL cannot be empty."; continue; fi
+    _info "Checking FortiGate is reachable at ${FGT_URL}…"
+    HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
+        "${FGT_URL}/" 2>/dev/null || echo "000")
+    if [[ "$HTTP_CODE" != "000" ]]; then
+        _ok "FortiGate is reachable."
+        break
     fi
-fi
+    _warn "Could not reach ${FGT_URL} — check the URL or network. Re-enter to try again."
+done
+
+# 4 ── FortiGate credentials ───────────────────────────────────────────────────
+_field "FortiGate — Admin Username  [4]" \
+    "The admin account the tool will use on the firewall."
+while true; do
+    _ask "Username" "admin"; FGT_USERNAME="$_REPLY"
+    [[ -z "$FGT_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
+    break
+done
+
+_field "FortiGate — Admin Password  [5]" \
+    "Password for the FortiGate admin account above. Input is hidden."
+while true; do
+    _ask_secret "Password"; FGT_PASSWORD="$_REPLY"
+    [[ -z "$FGT_PASSWORD" ]] && { _warn "Password cannot be empty."; continue; }
+    break
+done
+
+# 5 ── Quarantine group ────────────────────────────────────────────────────────
+_field "FortiGate — Quarantine Group Name  [6]" \
+    "Name of the address group the tool will create and manage on the FortiGate." \
+    "You will add firewall deny policies referencing this group in Step 8."
+while true; do
+    _ask "Group name" "OT-Quarantine"; FMG_QUARANTINE_GROUP="$_REPLY"
+    [[ -z "$FMG_QUARANTINE_GROUP" ]] && { _warn "Group name cannot be empty."; continue; }
+    break
+done
+
+fi  # end mode branch
 
 # ── TLS verification ──────────────────────────────────────────────────────────
 _field "TLS Certificate Verification" \
@@ -530,30 +545,44 @@ systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}.service"
 _ok "Systemd service enabled — container will start automatically on reboot."
 
-# ── Step 8: FortiManager setup ────────────────────────────────────────────────
-_hdr "Step 8 — FortiManager setup"
+# ── Step 8: Fortinet setup ────────────────────────────────────────────────────
+_hdr "Step 8 — Fortinet setup"
 echo
-_choose "Configure FortiManager now?" \
-    "Full setup — create quarantine group + deny policies (recommended)" \
-    "Group only — create address group, I'll add policies manually in FM" \
-    "Skip — FortiManager is already configured"
-FM_CHOICE="$_REPLY"
 
-case "$FM_CHOICE" in
-    1)
-        _info "Running full FortiManager setup…"
-        docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm \
-            || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm' manually once credentials are confirmed."
-        ;;
-    2)
-        _info "Creating address group only…"
-        docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm --fm-setup=group \
-            || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm --fm-setup=group' manually."
-        ;;
-    3)
-        _info "Skipping FortiManager setup."
-        ;;
-esac
+if [[ "$MODE_CHOICE" == "1" ]]; then
+    # FortiManager mode
+    _choose "Configure FortiManager now?" \
+        "Full setup — create quarantine group + deny policies (recommended)" \
+        "Group only — create address group, I'll add policies manually in FM" \
+        "Skip — FortiManager is already configured"
+    FM_CHOICE="$_REPLY"
+
+    case "$FM_CHOICE" in
+        1)
+            _info "Running full FortiManager setup…"
+            docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm \
+                || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm' manually."
+            ;;
+        2)
+            _info "Creating address group only…"
+            docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm --fm-setup=group \
+                || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm --fm-setup=group' manually."
+            ;;
+        3)
+            _info "Skipping FortiManager setup."
+            ;;
+    esac
+else
+    # FortiGate-direct mode
+    _info "Creating address group on FortiGate…"
+    docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fw \
+        || _warn "FortiGate setup failed — run 'ot-quarantine --setup-fw' manually."
+    echo
+    _warn "Next steps in FortiGate:"
+    _warn "  1. Create a firewall policy DENYING traffic from '${FMG_QUARANTINE_GROUP}' (outbound)"
+    _warn "  2. Create a firewall policy DENYING traffic to '${FMG_QUARANTINE_GROUP}' (inbound)"
+    _warn "  3. Place both policies at the TOP of the firewall policy list"
+fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo

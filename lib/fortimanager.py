@@ -1,11 +1,10 @@
-"""FortiManager 7.x/8.x JSON-RPC API client + FortiGate direct REST client."""
+"""FortiManager 7.x/8.x JSON-RPC API client."""
 from __future__ import annotations
-import json
 import logging
-import urllib.request
-import ssl
 from typing import Any, Optional
 from .http_client import post_json, HTTPError
+# Re-exported so callers that do `from lib.fortimanager import FortiGateClient` keep working.
+from .fortigate import FortiGateClient, FortiGateError  # noqa: F401
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +34,6 @@ class FortiManagerClient:
 
     def _login(self, username: str, password: str) -> None:
         log.debug("Logging into FortiManager at %s…", self.base_url)
-        # Login returns session at the top level of the JSON body — bypass _rpc result-unwrap
         self._req_id += 1
         payload = {
             "id": self._req_id,
@@ -63,7 +61,7 @@ class FortiManagerClient:
                 pass
             self._session = None
 
-    # ── Core RPC ─────────────────────────────────────────────────────────────
+    # ── Core RPC ──────────────────────────────────────────────────────────────
 
     def _rpc(
         self,
@@ -89,7 +87,6 @@ class FortiManagerClient:
         except HTTPError as exc:
             raise FortiManagerError(f"HTTP request failed: {exc}") from exc
 
-        # FortiManager returns result codes inside the response body
         results = body.get("result", [])
         if results:
             status = results[0].get("status", {})
@@ -142,10 +139,7 @@ class FortiManagerClient:
         return []
 
     def ensure_quarantine_policies(self, group_name: str, pkg_name: str = "") -> dict:
-        """Create the two deny policies for the quarantine group if they don't already exist.
-
-        Returns a dict with keys 'outbound' and 'inbound', each True if created.
-        """
+        """Create the two deny policies for the quarantine group if they don't exist."""
         if not pkg_name:
             pkgs = self.get_policy_packages()
             pkg_name = pkgs[0] if pkgs else "default"
@@ -156,7 +150,6 @@ class FortiManagerClient:
         outbound_name = f"{group_name}-Block"
         inbound_name = f"{group_name}-Inbound-Block"
 
-        # Check existing
         try:
             existing = self._rpc("get", base) or []
             existing_names = {p.get("name", "") for p in (existing if isinstance(existing, list) else [])}
@@ -186,7 +179,7 @@ class FortiManagerClient:
         return created
 
     def ensure_address_object(self, ip: str, name: str = "") -> str:
-        """Create a host address object if it doesn't exist; return its name."""
+        """Create a host address object in the ADOM if it doesn't exist; return its name."""
         obj_name = name or f"OT-Q-{ip.replace('.', '_')}"
         path = self._obj_path(f"firewall/address/{obj_name}")
         try:
@@ -208,12 +201,13 @@ class FortiManagerClient:
         ip: str,
         group_name: str,
         asset_name: str = "",
-        fgt: "Optional[FortiGateClient]" = None,
     ) -> dict:
-        """Add an IP to the quarantine address group.
+        """Add an IP to the quarantine address group via FortiManager.
 
-        1. Ensure a /32 address object exists in FortiManager ADOM and on the device.
-        2. Update the group in FortiManager ADOM and on the device.
+        1. Ensure a /32 address object exists in the ADOM.
+        2. Update the group in the ADOM.
+        3. Write both to the FM per-device config database so the next
+           install/device push carries them reliably.
         """
         obj_name = self.ensure_address_object(ip, f"OT-Q-{asset_name}" if asset_name else "")
 
@@ -227,34 +221,25 @@ class FortiManagerClient:
             m if isinstance(m, str) else m.get("name", "")
             for m in (group.get("member") or [])
         ]
-        # strip placeholder
         real = [m for m in existing if m and m != "none"]
         if obj_name in real:
             log.warning("%r is already in group %r — no change needed.", obj_name, group_name)
             return {"status": "already_member", "object": obj_name, "group": group_name}
 
         new_members = real + [obj_name]
-        # Update FortiManager ADOM
         path = self._obj_path(f"firewall/addrgrp/{group_name}")
         self._rpc("update", path, {"member": new_members})
         log.info("Added %r (%s) to group %r in ADOM.", obj_name, ip, group_name)
 
-        # Push directly to device (FortiManager install doesn't reliably sync address objects)
-        if fgt is not None:
-            fgt.ensure_address(obj_name, ip)
-            fgt.set_addrgrp_members(group_name, new_members)
-            log.info("Pushed %r + group %r directly to FortiGate.", obj_name, group_name)
-        else:
-            # Fall back: write to FM's per-device config database so the next install
-            # pushes the address object reliably (no delta-sync skip).
-            device = self._get_device_name(hint_ip=ip)
-            if device:
-                try:
-                    self.ensure_address_on_device(device, obj_name, ip)
-                    self.update_addrgrp_on_device(device, group_name, new_members)
-                    log.info("Wrote %r + group %r to FM device-db for %r.", obj_name, group_name, device)
-                except FortiManagerError as exc:
-                    log.warning("FM device-db write failed (will rely on next install): %s", exc)
+        # Write to FM per-device config database for immediate effect on next install
+        device = self._get_device_name(hint_ip=ip)
+        if device:
+            try:
+                self.ensure_address_on_device(device, obj_name, ip)
+                self.update_addrgrp_on_device(device, group_name, new_members)
+                log.info("Wrote %r + group %r to FM device-db for %r.", obj_name, group_name, device)
+            except FortiManagerError as exc:
+                log.warning("FM device-db write failed (will rely on next install): %s", exc)
 
         return {"status": "added", "object": obj_name, "group": group_name}
 
@@ -280,9 +265,9 @@ class FortiManagerClient:
 
         Priority:
         1. FMG_DEVICE_NAME env var if set
-        2. hint_ip match against device 'ip' field
+        2. hint_ip exact match against device 'ip' field
         3. FGT_URL env var hostname/IP match
-        4. First device in the ADOM
+        4. First device in the ADOM (with warning if multiple)
         """
         import os, re
         explicit = (os.environ.get("FMG_DEVICE_NAME") or "").strip()
@@ -291,7 +276,6 @@ class FortiManagerClient:
         devices = self.list_devices()
         if not devices:
             return ""
-        # Build IP search candidates
         candidates = set()
         if hint_ip:
             candidates.add(hint_ip)
@@ -301,7 +285,6 @@ class FortiManagerClient:
             if m:
                 candidates.add(m.group(1))
             else:
-                # hostname form — try last segment
                 host = fgt_url.split("//")[-1].split("/")[0].split(":")[0]
                 candidates.add(host)
         if candidates:
@@ -309,7 +292,7 @@ class FortiManagerClient:
                 if isinstance(dev, dict):
                     dev_ip = str(dev.get("ip", dev.get("management_ip", ""))).strip()
                     for cand in candidates:
-                        if cand and cand == dev_ip:  # exact match — "10.0.0.1" must not match "10.0.0.201"
+                        if cand and cand == dev_ip:  # exact match
                             return dev.get("name", "")
         if isinstance(devices[0], dict):
             name = devices[0].get("name", "")
@@ -323,11 +306,7 @@ class FortiManagerClient:
         return ""
 
     def ensure_address_on_device(self, device: str, obj_name: str, ip: str, vdom: str = "root") -> None:
-        """Directly create a /32 host address in the device's config in FortiManager.
-
-        This writes to the per-device config database in FortiManager, bypassing
-        the ADOM-level delta-sync that skips new address objects during install.
-        """
+        """Write a /32 host address directly to the device's config in FortiManager."""
         path = self._dev_path(device, vdom, f"firewall/address/{obj_name}")
         try:
             self._rpc("get", path)
@@ -368,11 +347,7 @@ class FortiManagerClient:
         return self._rpc("get", path) or []
 
     def install_policy_package(self, pkg_name: str, target_devices: list[str] | None = None) -> dict:
-        """Trigger a policy install for the ADOM's policy package.
-
-        target_devices: list of device names; if empty, installs to all scope members.
-        Returns the raw RPC result (contains task ID).
-        """
+        """Trigger a policy install for the ADOM's policy package."""
         log.info("Installing policy package %r…", pkg_name)
         data: dict = {
             "adom": self.adom,
@@ -390,12 +365,7 @@ class FortiManagerClient:
         timeout: int = 180,
         progress_cb=None,
     ) -> str:
-        """Push full device config from FortiManager to the managed FortiGate.
-
-        Uses securityconsole/install/device which reliably pushes ALL objects
-        including address objects with their attributes (unlike install/package
-        which only does a delta-sync and skips new address object attribute updates).
-        """
+        """Push full device config from FortiManager to the managed FortiGate."""
         import time
         if not device_name:
             device_name = self._get_device_name()
@@ -472,7 +442,6 @@ class FortiManagerClient:
         self,
         ip: str,
         group_name: str,
-        fgt: "Optional[FortiGateClient]" = None,
     ) -> dict:
         """Remove all /32 address objects matching *ip* from the quarantine group."""
         group = self.get_address_group(group_name)
@@ -498,28 +467,21 @@ class FortiManagerClient:
             keep.append(obj_name)
         if not to_remove:
             return {"status": "not_member", "ip": ip, "group": group_name}
-        # Update ADOM
+
         adom_members = keep if keep else ["none"]
         path = self._obj_path(f"firewall/addrgrp/{group_name}")
         self._rpc("update", path, {"member": adom_members})
         log.info("Removed %s from group %r in ADOM.", to_remove, group_name)
-        # Push directly to device
-        if fgt is not None:
-            device_keep = keep if keep else []
-            if device_keep:
-                fgt.set_addrgrp_members(group_name, device_keep)
-            else:
-                fgt.set_addrgrp_members(group_name, ["none"])
-            log.info("Pushed group %r release directly to FortiGate.", group_name)
-        else:
-            device = self._get_device_name(hint_ip=ip)
-            if device:
-                try:
-                    dev_members = keep if keep else ["none"]
-                    self.update_addrgrp_on_device(device, group_name, dev_members)
-                    log.info("Wrote group %r release to FM device-db for %r.", group_name, device)
-                except FortiManagerError as exc:
-                    log.warning("FM device-db write failed on release: %s", exc)
+
+        device = self._get_device_name(hint_ip=ip)
+        if device:
+            try:
+                dev_members = keep if keep else ["none"]
+                self.update_addrgrp_on_device(device, group_name, dev_members)
+                log.info("Wrote group %r release to FM device-db for %r.", group_name, device)
+            except FortiManagerError as exc:
+                log.warning("FM device-db write failed on release: %s", exc)
+
         return {"status": "removed", "objects": to_remove, "group": group_name}
 
     # ── Context manager ───────────────────────────────────────────────────────
@@ -531,14 +493,6 @@ class FortiManagerClient:
         self.logout()
 
 
-# ── FortiGate direct REST client ──────────────────────────────────────────────
-# Used to push address objects directly to the device, bypassing FortiManager's
-# delta-sync which does not reliably push new address objects after a policy install.
-
-class FortiGateError(Exception):
-    pass
-
-
 def _task_install_ok(task: dict) -> bool:
     """True if task history contains 'install OK/verify FAIL' — push succeeded, only verify failed."""
     for line in (task.get("line") or []):
@@ -548,96 +502,3 @@ def _task_install_ok(task: dict) -> bool:
             if isinstance(hist, dict) and "install ok" in str(hist.get("detail", "")).lower():
                 return True
     return False
-
-
-class FortiGateClient:
-    """Thin REST client for the FortiGate device API (v2)."""
-
-    def __init__(self, url: str, username: str, password: str):
-        self.base = url.rstrip("/")
-        self._ctx = ssl.create_default_context()
-        self._ctx.check_hostname = False
-        self._ctx.verify_mode = ssl.CERT_NONE
-        self._csrf: Optional[str] = None
-        self._cookies: dict = {}
-        self._login(username, password)
-
-    def _login(self, username: str, password: str) -> None:
-        import http.cookiejar
-        self._jar = http.cookiejar.CookieJar()
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=self._ctx),
-            urllib.request.HTTPCookieProcessor(self._jar),
-        )
-        payload = json.dumps({"username": username, "secretkey": password, "ajax": 1}).encode()
-        req = urllib.request.Request(
-            f"{self.base}/api/v2/authentication",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with opener.open(req, timeout=15) as resp:
-            body = json.loads(resp.read())
-        # Check login status in response body before looking for tokens
-        status = body.get("status", 0)
-        if status != 0:
-            err_msg = body.get("error_message") or body.get("status_message") or f"status={status}"
-            raise FortiGateError(f"FortiGate login failed: {err_msg}")
-        # Extract CSRF token from cookies (name format: ccsrf_token_443_<hash>)
-        for cookie in self._jar:
-            if "csrf" in cookie.name.lower() and cookie.value:
-                self._csrf = cookie.value.strip('"')
-                break
-        if not self._csrf:
-            raise FortiGateError("FortiGate login failed — no CSRF token in response cookies")
-        self._opener = opener
-        log.debug("FortiGate session established, csrf=%s", self._csrf[:8] + "…")
-
-    def _headers(self) -> dict:
-        h: dict = {"Content-Type": "application/json"}
-        if self._csrf:
-            h["X-CSRFTOKEN"] = self._csrf
-        return h
-
-    def _req(self, method: str, path: str, data: Any = None) -> Any:
-        url = f"{self.base}/api/v2/cmdb/{path}"
-        payload = json.dumps(data).encode() if data is not None else None
-        req = urllib.request.Request(url, data=payload, headers=self._headers(), method=method)
-        try:
-            with self._opener.open(req, timeout=15) as resp:
-                body = json.loads(resp.read())
-                return body
-        except urllib.error.HTTPError as exc:
-            body_text = exc.read().decode(errors="replace")
-            raise FortiGateError(f"FortiGate {method} {path} → {exc.code}: {body_text}") from exc
-
-    def ensure_address(self, name: str, ip: str) -> None:
-        """Create a /32 host address object on the device if it doesn't exist."""
-        try:
-            self._req("GET", f"firewall/address/{name}")
-            log.debug("FortiGate address %r already exists.", name)
-            return
-        except FortiGateError as exc:
-            if "404" not in str(exc) and "Entry Not Found" not in str(exc):
-                raise
-        log.info("Creating FortiGate address object %r = %s", name, ip)
-        self._req("POST", "firewall/address", {
-            "name": name,
-            "type": "ipmask",
-            "subnet": f"{ip}/32",
-            "comment": "OT quarantine — ot-fortiquarantine",
-        })
-
-    def set_addrgrp_members(self, group_name: str, members: list[str]) -> None:
-        """Replace the member list of an address group on the device."""
-        payload = {"member": [{"name": m} for m in members]}
-        try:
-            self._req("PUT", f"firewall/addrgrp/{group_name}", payload)
-            log.info("FortiGate addrgrp %r members updated: %s", group_name, members)
-        except FortiGateError as exc:
-            if "404" not in str(exc):
-                raise
-            # Group doesn't exist on device — create it
-            payload["name"] = group_name
-            self._req("POST", "firewall/addrgrp", payload)
-            log.info("FortiGate addrgrp %r created with members: %s", group_name, members)
