@@ -30,37 +30,39 @@ _field() {
     [[ -n "${3:-}" ]] && echo -e "  ${DIM}$3${R}"
 }
 _ask() {
+    # Always read/write via /dev/tty so prompts work inside $() substitutions.
     local prompt="$1" default="${2:-}" var
     local hint="${default:+  ${DIM}[${default}]${R}}"
-    printf "${BOLD}  %s${R}%b: " "$prompt" "$hint"
-    IFS= read -r var
+    printf "${BOLD}  %s${R}%b: " "$prompt" "$hint" >/dev/tty
+    IFS= read -r var </dev/tty || var=""
     echo "${var:-$default}"
 }
 _ask_secret() {
     local prompt="$1" var
-    printf "${BOLD}  %s${R}: " "$prompt"
-    IFS= read -rs var; echo
+    printf "${BOLD}  %s${R}: " "$prompt" >/dev/tty
+    IFS= read -rs var </dev/tty || var=""
+    echo >/dev/tty
     echo "$var"
 }
 _choose() {
     # _choose "prompt" opt1 opt2 opt3  → prints chosen index (1-based)
     local prompt="$1"; shift; local opts=("$@")
-    echo -e "\n${BOLD}  $prompt${R}"
-    for i in "${!opts[@]}"; do
-        echo -e "    ${CYN}[$((i+1))]${R} ${opts[$i]}"
-    done
+    { echo -e "\n${BOLD}  $prompt${R}";
+      for i in "${!opts[@]}"; do echo -e "    ${CYN}[$((i+1))]${R} ${opts[$i]}"; done
+    } >/dev/tty
     while true; do
-        printf "${BOLD}  Choice [1]:${R} "
-        IFS= read -r sel; sel="${sel:-1}"
+        printf "${BOLD}  Choice [1]:${R} " >/dev/tty
+        IFS= read -r sel </dev/tty || sel=""
+        sel="${sel:-1}"
         if [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#opts[@]} )); then
             echo "$sel"; return
         fi
-        echo "  Please enter a number 1–${#opts[@]}."
+        echo "  Please enter a number 1–${#opts[@]}." >/dev/tty
     done
 }
 _confirm() {
-    printf "${BOLD}  $1 [y/N]:${R} "
-    IFS= read -r ans
+    printf "${BOLD}  $1 [y/N]:${R} " >/dev/tty
+    IFS= read -r ans </dev/tty || ans=""
     [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
 }
 
@@ -184,7 +186,29 @@ fi
 _field "Tenable OT Security — API Key  [2/9]" \
     "The API key the tool uses to query findings. Input is hidden." \
     "Where to find it: OT Security web UI → Settings → API Keys → Create key"
-OT_API_KEY=$(_ask_secret "API key")
+while true; do
+    OT_API_KEY=$(_ask_secret "API key")
+    if [[ -z "$OT_API_KEY" ]]; then
+        _warn "API key cannot be empty. Please try again."
+        continue
+    fi
+    _info "Verifying API key against ${OT_URL}…"
+    HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
+        -X POST "${OT_URL}/graphql" \
+        -H "Content-Type: application/json" \
+        -H "X-APIKeys: key=${OT_API_KEY}" \
+        -d '{"query":"{ sites { id } }"}' 2>/dev/null || echo "000")
+    if [[ "$HTTP_CODE" == "200" ]]; then
+        _ok "API key verified successfully."
+        break
+    elif [[ "$HTTP_CODE" == "401" || "$HTTP_CODE" == "403" ]]; then
+        _warn "API key rejected (HTTP ${HTTP_CODE}). Please check and re-enter."
+    elif [[ "$HTTP_CODE" == "000" ]]; then
+        _warn "Could not reach ${OT_URL} — check the URL or network. Re-enter to try again."
+    else
+        _warn "Unexpected response (HTTP ${HTTP_CODE}). Re-enter to try again."
+    fi
+done
 
 # 3 ── FortiManager URL ────────────────────────────────────────────────────────
 _field "FortiManager — URL  [3/9]" \

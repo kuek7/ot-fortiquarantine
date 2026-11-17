@@ -555,6 +555,21 @@ def _quarantine_via_fmg(ip: str, asset_name: str, group_name: str, finding_id: s
             print(f"Run  ot-quarantine --create-group  to create the {group_name!r} group first.")
         sys.exit(1)
 
+    # Offer to resolve the finding in OT Security after a successful quarantine
+    if finding_id:
+        print()
+        ans = input(f"  Resolve this finding in Tenable OT Security? [y/N] ").strip().lower()
+        if ans in ("y", "yes"):
+            try:
+                ot = _build_ot_client()
+                ok = ot.resolve_finding(finding_id)
+                if ok:
+                    _ok("Finding resolved in Tenable OT Security.")
+                else:
+                    print(f"  {_c('!', _YLW)} Could not resolve finding — the appliance may not support this operation.")
+            except Exception as exc:
+                print(f"  {_c('!', _YLW)} Could not resolve finding: {exc}")
+
 
 # ── Client factories ──────────────────────────────────────────────────────────
 

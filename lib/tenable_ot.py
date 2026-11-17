@@ -233,6 +233,27 @@ class TenableOTClient:
         except TenableOTError:
             return []
 
+    def resolve_finding(self, finding_id: str) -> bool:
+        """Resolve/accept a policy finding in OT Security. Returns True on success."""
+        safe_id = finding_id.replace('"', "")
+        # Try the standard resolvePolicyFindings mutation first; fall back to
+        # acceptPolicyFindings if the first name is not known by this appliance version.
+        for mutation_name in ("resolvePolicyFindings", "acceptPolicyFindings"):
+            mutation = f"""mutation {{
+  {mutation_name}(input: {{ids: ["{safe_id}"]}}) {{
+    findings {{ id status }}
+  }}
+}}"""
+            try:
+                data = self._gql(mutation)
+                if data:
+                    return True
+            except TenableOTError as exc:
+                if "unknown" in str(exc).lower() or "field" in str(exc).lower():
+                    continue  # try next mutation name
+                raise
+        return False
+
     def list_sites(self) -> list[dict]:
         """Return the local ICP as a single-element list (compatible with multi-site interface)."""
         data = self._gql(_GQL_LIST_SITES)
