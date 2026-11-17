@@ -16,7 +16,9 @@ No external dependencies — uses only Python standard library.
 from __future__ import annotations
 import argparse
 import logging
+import logging.handlers
 import os
+import socket
 import sys
 from pathlib import Path
 
@@ -141,6 +143,23 @@ def _setup_logging(log_file: str, verbose: bool) -> None:
         fh.setLevel(logging.INFO)
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s — %(message)s"))
         handlers.append(fh)
+    syslog_host = _get("SYSLOG_HOST")
+    if syslog_host:
+        syslog_port  = int(_get("SYSLOG_PORT", "514"))
+        syslog_proto = _get("SYSLOG_PROTO", "udp").lower()
+        socktype = socket.SOCK_STREAM if syslog_proto == "tcp" else socket.SOCK_DGRAM
+        try:
+            sh = logging.handlers.SysLogHandler(
+                address=(syslog_host, syslog_port),
+                facility=logging.handlers.SysLogHandler.LOG_LOCAL0,
+                socktype=socktype,
+            )
+            sh.setLevel(logging.INFO)
+            sh.setFormatter(logging.Formatter("ot-quarantine: %(message)s"))
+            handlers.append(sh)
+        except OSError as exc:
+            # Non-fatal — continue without syslog if host is unreachable at startup
+            print(f"  Warning: syslog setup failed ({syslog_host}:{syslog_port}): {exc}", file=sys.stderr)
     if handlers:
         logging.basicConfig(level=logging.DEBUG, handlers=handlers)
     else:
@@ -380,6 +399,10 @@ def cmd_release(args) -> None:
             print(f"\n{_c('i', _YLW)} {ip} is not in {group_name!r} — nothing to do.")
             sys.exit(0)
         print(f"  Removed: {result['objects']}")
+        logging.getLogger(__name__).info(
+            "RELEASE: ip=%s group=%s result=%s objects=%s",
+            ip, group_name, result["status"], result.get("objects", []),
+        )
         _do_auto_install(fmg)
     _box("Released", [f"IP address : {_c(ip, _BOLD)}", f"Group      : {group_name}",
                       "Policy reinstalled on all managed firewalls."], _YLW)

@@ -193,6 +193,23 @@ else
     _warn "TLS verification disabled — self-signed certificates accepted."
 fi
 
+echo
+echo -e "  ${BOLD}Syslog / SIEM forwarding${R}  ${DIM}(optional)${R}"
+echo "  Quarantine and release events can be forwarded to a syslog server or SIEM."
+echo "  Events are sent as LOCAL0 facility in key=value format."
+SYSLOG_HOST=""
+SYSLOG_PORT="514"
+SYSLOG_PROTO="udp"
+if _confirm "Forward audit events to a syslog server?"; then
+    SYSLOG_HOST=$(_ask "Syslog server IP or hostname" "")
+    SYSLOG_PORT=$(_ask "Syslog port" "514")
+    PROTO_CHOICE=$(_choose "Protocol" "UDP (standard, fire-and-forget)" "TCP (reliable delivery)")
+    [[ "$PROTO_CHOICE" == "2" ]] && SYSLOG_PROTO="tcp" || SYSLOG_PROTO="udp"
+    _ok "Syslog configured: ${SYSLOG_HOST}:${SYSLOG_PORT}/${SYSLOG_PROTO^^}"
+else
+    _info "Syslog disabled — audit events written to local log file only."
+fi
+
 # ── Step 4: Write config ──────────────────────────────────────────────────────
 _hdr "Step 4 — Writing config"
 
@@ -220,6 +237,10 @@ FGT_PASSWORD=${FGT_PASSWORD}
 
 TLS_VERIFY=${TLS_VERIFY}
 LOG_FILE=/app/logs/quarantine-audit.log
+
+SYSLOG_HOST=${SYSLOG_HOST}
+SYSLOG_PORT=${SYSLOG_PORT}
+SYSLOG_PROTO=${SYSLOG_PROTO}
 EOF
 
 chmod 600 "$CONFIG_FILE"
