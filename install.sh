@@ -22,6 +22,13 @@ _info(){ echo -e "${CYN}  →${R}  $*"; }
 _warn(){ echo -e "${YLW}  !${R}  $*"; }
 _err() { echo -e "${RED}${BOLD}  ✗  $*${R}" >&2; }
 _hdr() { echo -e "\n${BOLD}${CYN}━━  $*  ━━${R}"; }
+_field() {
+    # _field "Title" "What it is" ["Hint: where to find it"]
+    echo
+    echo -e "  ${BOLD}${CYN}▸ $1${R}"
+    echo -e "  $2"
+    [[ -n "${3:-}" ]] && echo -e "  ${DIM}$3${R}"
+}
 _ask() {
     local prompt="$1" default="${2:-}" var
     local hint="${default:+  ${DIM}[${default}]${R}}"
@@ -56,6 +63,14 @@ _confirm() {
     IFS= read -r ans
     [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
 }
+
+# ── Detect if running on the Tenable OT Security appliance (ICP) ─────────────
+ON_ICP=false
+if systemctl list-units --type=service --state=active 2>/dev/null | grep -qi "tenable\|ot-security\|ot_security"; then
+    ON_ICP=true
+elif curl -sk --max-time 2 https://localhost/api/v1/health &>/dev/null; then
+    ON_ICP=true
+fi
 
 # ── Root check ────────────────────────────────────────────────────────────────
 if [[ $EUID -ne 0 ]]; then
@@ -151,91 +166,116 @@ cp -r "$SOURCE_DIR/." "$INSTALL_DIR/"
 _ok "Files installed to $INSTALL_DIR"
 
 # ── Step 3: Configuration ─────────────────────────────────────────────────────
-_hdr "Step 3 — Configuration"
-echo "  You will be asked for credentials for Tenable OT Security and FortiManager."
-echo "  Press Enter to accept the value shown in [brackets]."
-echo
+_hdr "Step 3 — Configuration  (9 questions)"
+echo "  Answer each question. Press Enter to accept the value shown in [brackets]."
 
-# ── Tenable OT Security ───────────────────────────────────────────────────────
-echo -e "  ${BOLD}${CYN}[ 1/5 ]  Tenable OT Security${R}"
-echo "  The appliance that detects threats in your OT network."
-echo "  You need: the IP address of the appliance, and an API key."
-echo -e "  ${DIM}  → API key: log in to OT Security → Settings → API Keys → Create key${R}"
-echo
-OT_URL=$(_ask "  IP address or URL of the OT Security appliance" "https://10.0.0.222")
-OT_API_KEY=$(_ask_secret "  API key (input hidden)")
-echo
+# 1 ── OT Security URL ─────────────────────────────────────────────────────────
+if [[ "$ON_ICP" == "true" ]]; then
+    OT_URL="https://localhost"
+    _ok "Detected: running on the Tenable OT Security appliance — using https://localhost"
+else
+    _field "Tenable OT Security — Appliance URL  [1/9]" \
+        "The URL of your Tenable OT Security appliance — the same address you open in a browser to log in." \
+        "Example: https://10.0.0.222"
+    OT_URL=$(_ask "Appliance URL" "https://10.0.0.222")
+fi
 
-# ── FortiManager ──────────────────────────────────────────────────────────────
-echo -e "  ${BOLD}${CYN}[ 2/5 ]  FortiManager${R}"
-echo "  The central management platform for your Fortinet firewalls."
-echo "  You need: IP address, admin username and password, and the ADOM name."
-echo -e "  ${DIM}  → ADOM: in FortiManager, the top-left dropdown shows your ADOM name (default: root)${R}"
-echo
-FMG_URL=$(_ask "  IP address or URL of FortiManager" "https://10.0.0.200")
-FMG_USERNAME=$(_ask "  FortiManager admin username" "admin")
-FMG_PASSWORD=$(_ask_secret "  FortiManager admin password (input hidden)")
-FMG_ADOM=$(_ask "  ADOM name" "root")
-echo
+# 2 ── OT Security API key ─────────────────────────────────────────────────────
+_field "Tenable OT Security — API Key  [2/9]" \
+    "The API key the tool uses to query findings. Input is hidden." \
+    "Where to find it: OT Security web UI → Settings → API Keys → Create key"
+OT_API_KEY=$(_ask_secret "API key")
 
-# ── Quarantine settings ───────────────────────────────────────────────────────
-echo -e "  ${BOLD}${CYN}[ 3/5 ]  Quarantine settings${R}"
-echo "  The quarantine group is an address group in FortiManager."
-echo "  Devices are added to this group when quarantined and removed when released."
-echo "  The installer can create this group and the deny policies automatically (Step 8)."
-echo
-FMG_QUARANTINE_GROUP=$(_ask "  Quarantine group name" "OT-Quarantine")
-if _confirm "  Automatically push config to firewall after every quarantine/release?"; then
+# 3 ── FortiManager URL ────────────────────────────────────────────────────────
+_field "FortiManager — URL  [3/9]" \
+    "The URL of your FortiManager — the same address you open in a browser to log in." \
+    "Example: https://10.0.0.200"
+FMG_URL=$(_ask "FortiManager URL" "https://10.0.0.200")
+
+# 4 ── FortiManager credentials ───────────────────────────────────────────────
+_field "FortiManager — Admin Username  [4/9]" \
+    "The admin account the tool will use to manage address objects and push policies."
+FMG_USERNAME=$(_ask "Username" "admin")
+
+_field "FortiManager — Admin Password  [5/9]" \
+    "Password for the FortiManager admin account above. Input is hidden."
+FMG_PASSWORD=$(_ask_secret "Password")
+
+# 5 ── FortiManager ADOM ───────────────────────────────────────────────────────
+_field "FortiManager — ADOM  [6/9]" \
+    "Administrative Domain that manages your FortiGate(s). Most deployments use 'root'." \
+    "Where to find it: in FortiManager, the ADOM name appears in the top-left dropdown menu."
+FMG_ADOM=$(_ask "ADOM name" "root")
+
+# 6 ── Quarantine group ────────────────────────────────────────────────────────
+_field "FortiManager — Quarantine Group Name  [7/9]" \
+    "Name of the address group in FortiManager that holds quarantined devices." \
+    "The installer will create this group and the deny policies automatically in Step 8."
+FMG_QUARANTINE_GROUP=$(_ask "Group name" "OT-Quarantine")
+
+# 7 ── Auto-push ───────────────────────────────────────────────────────────────
+_field "FortiManager — Auto-push Policy  [8/9]" \
+    "If enabled, the firewall policy is pushed to the FortiGate automatically after every" \
+    "quarantine or release. If disabled, you must push the policy manually in FortiManager."
+if _confirm "Automatically push policy to firewall after quarantine/release?"; then
     FMG_AUTO_INSTALL="true"
-    _ok "Auto-push enabled — firewall policy updates immediately on quarantine/release."
+    _ok "Auto-push enabled."
 else
     FMG_AUTO_INSTALL="false"
-    _warn "Auto-push disabled — you must push policy changes manually in FortiManager."
+    _warn "Auto-push disabled — remember to push policy manually after each quarantine/release."
 fi
-echo
 
-# ── FortiGate direct access ───────────────────────────────────────────────────
-echo -e "  ${BOLD}${CYN}[ 4/5 ]  FortiGate direct access${R}  ${DIM}(recommended)${R}"
-echo "  Direct access to the FortiGate allows the tool to create address objects"
-echo "  on the firewall immediately — without waiting for FortiManager to sync."
-echo "  Skip this only if your FortiGate has no direct network access from this server."
-echo
-if _confirm "  Configure direct FortiGate access?"; then
-    FGT_URL=$(_ask "  IP address or URL of the FortiGate" "https://10.0.0.1")
-    FGT_USERNAME=$(_ask "  FortiGate admin username" "admin")
-    FGT_PASSWORD=$(_ask_secret "  FortiGate admin password (input hidden)")
+# 8 ── FortiGate direct access ─────────────────────────────────────────────────
+_field "FortiGate — Direct Access  [9/9]  (recommended)" \
+    "Direct access lets the tool create address objects on the firewall immediately," \
+    "without waiting for FortiManager to sync. Recommended for instant quarantine effect."
+if _confirm "Configure direct FortiGate access?"; then
+    _field "FortiGate — URL" \
+        "The URL of the FortiGate firewall itself (not FortiManager)." \
+        "Example: https://10.0.0.1"
+    FGT_URL=$(_ask "FortiGate URL" "https://10.0.0.1")
+    _field "FortiGate — Admin Username" \
+        "The admin account on the FortiGate. Can be the same as FortiManager or separate."
+    FGT_USERNAME=$(_ask "Username" "admin")
+    _field "FortiGate — Admin Password" \
+        "Password for the FortiGate admin account above. Input is hidden."
+    FGT_PASSWORD=$(_ask_secret "Password")
 else
     FGT_URL=""
     FGT_USERNAME="admin"
     FGT_PASSWORD=""
-    _warn "Skipped — quarantine will rely on FortiManager sync only."
+    _warn "Skipped — quarantine will rely on FortiManager sync only (slower)."
 fi
-echo
 
-# ── TLS + Syslog ──────────────────────────────────────────────────────────────
-echo -e "  ${BOLD}${CYN}[ 5/5 ]  Security & logging${R}"
-echo
-echo "  TLS certificate verification:"
-echo "  → Choose YES if FortiManager/FortiGate have certificates from a trusted CA."
-echo "  → Choose NO  if they use self-signed certificates (common in OT labs)."
-if _confirm "  Verify TLS certificates?"; then
+# 9 ── TLS verification ────────────────────────────────────────────────────────
+_field "TLS Certificate Verification" \
+    "Should the tool verify the TLS certificate of FortiManager and FortiGate?" \
+    "→ Yes: only if they use a certificate from a trusted CA.  → No: for self-signed certs (standard in OT labs)."
+if _confirm "Verify TLS certificates?"; then
     TLS_VERIFY="true"
     _ok "TLS verification enabled."
 else
     TLS_VERIFY="false"
     _warn "TLS verification disabled — self-signed certificates accepted."
 fi
-echo
-echo "  Syslog / SIEM forwarding:"
-echo "  Quarantine and release events can be sent to a central syslog server or SIEM."
-echo "  Events use LOCAL0 facility, tagged 'ot-quarantine', in key=value format."
+
+# 10 ── Syslog ─────────────────────────────────────────────────────────────────
+_field "Syslog / SIEM Forwarding  (optional)" \
+    "Send quarantine and release events to a central syslog server or SIEM in real time." \
+    "Events are tagged 'ot-quarantine', facility LOCAL0, in key=value format."
 SYSLOG_HOST=""
 SYSLOG_PORT="514"
 SYSLOG_PROTO="udp"
-if _confirm "  Forward audit events to a syslog server?"; then
-    SYSLOG_HOST=$(_ask "  Syslog server IP or hostname" "")
-    SYSLOG_PORT=$(_ask "  Syslog port" "514")
-    PROTO_CHOICE=$(_choose "  Protocol" "UDP (standard, works everywhere)" "TCP (reliable, requires syslog-ng/rsyslog)")
+if _confirm "Forward audit events to a syslog server?"; then
+    _field "Syslog — Server Address" \
+        "IP address or hostname of your syslog server or SIEM collector."
+    SYSLOG_HOST=$(_ask "Syslog server" "")
+    _field "Syslog — Port" \
+        "UDP/TCP port the syslog server listens on. Standard is 514."
+    SYSLOG_PORT=$(_ask "Port" "514")
+    _field "Syslog — Protocol" \
+        "UDP is standard and works with all syslog servers. TCP gives reliable delivery but requires syslog-ng or rsyslog."
+    PROTO_CHOICE=$(_choose "Protocol" "UDP — standard, works everywhere" "TCP — reliable delivery (syslog-ng / rsyslog)")
     [[ "$PROTO_CHOICE" == "2" ]] && SYSLOG_PROTO="tcp" || SYSLOG_PROTO="udp"
     _ok "Syslog configured: ${SYSLOG_HOST}:${SYSLOG_PORT}/${SYSLOG_PROTO^^}"
 else
