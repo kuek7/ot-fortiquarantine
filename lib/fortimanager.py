@@ -236,10 +236,13 @@ class FortiManagerClient:
         if device:
             try:
                 self.ensure_address_on_device(device, obj_name, ip)
-                self.update_addrgrp_on_device(device, group_name, new_members)
-                log.info("Wrote %r + group %r to FM device-db for %r.", obj_name, group_name, device)
             except FortiManagerError as exc:
-                log.warning("FM device-db write failed (will rely on next install): %s", exc)
+                log.warning("FM device-db address write failed: %s", exc)
+            try:
+                self.update_addrgrp_on_device(device, group_name, new_members)
+                log.info("Wrote group %r to FM device-db for %r.", group_name, device)
+            except FortiManagerError as exc:
+                log.warning("FM device-db group write failed (will rely on next install): %s", exc)
 
         return {"status": "added", "object": obj_name, "group": group_name}
 
@@ -494,7 +497,16 @@ class FortiManagerClient:
                 self.update_addrgrp_on_device(device, group_name, dev_members)
                 log.info("Wrote group %r release to FM device-db for %r.", group_name, device)
             except FortiManagerError as exc:
-                log.warning("FM device-db write failed on release: %s", exc)
+                log.warning("FM device-db group write failed on release: %s", exc)
+            # Delete the address objects from device-db so the diff install generates
+            # "delete firewall address <obj>" commands. Without this, member=["none"] is
+            # treated as a no-op by FortiManager's diff engine and nothing gets pushed.
+            for obj_name in to_remove:
+                try:
+                    self._rpc("delete", self._dev_path(device, "root", f"firewall/address/{obj_name}"))
+                    log.info("Deleted device-db address %r for %r.", obj_name, device)
+                except FortiManagerError as exc:
+                    log.warning("Could not delete device-db address %r: %s", obj_name, exc)
 
         return {"status": "removed", "objects": to_remove, "group": group_name}
 

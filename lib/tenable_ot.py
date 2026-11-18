@@ -233,26 +233,39 @@ class TenableOTClient:
         except TenableOTError:
             return []
 
-    def resolve_finding(self, finding_id: str) -> bool:
-        """Resolve/accept a policy finding in OT Security. Returns True on success."""
+    def resolve_finding(self, finding_id: str, comment: str | None = None) -> bool:
+        """Resolve a policy finding in OT Security by ID. Returns True if resolved."""
         safe_id = finding_id.replace('"', "")
-        # Try the standard resolvePolicyFindings mutation first; fall back to
-        # acceptPolicyFindings if the first name is not known by this appliance version.
-        for mutation_name in ("resolvePolicyFindings", "acceptPolicyFindings"):
-            mutation = f"""mutation {{
-  {mutation_name}(input: {{ids: ["{safe_id}"]}}) {{
-    findings {{ id status }}
+        safe_comment = comment.replace("\\", "\\\\").replace('"', '\\"') if comment else None
+        comment_arg = f', comment: "{safe_comment}"' if safe_comment else ""
+        mutation = f"""mutation {{
+  resolveFindings(
+    filter: {{ field: id, op: Equal, values: ["{safe_id}"] }}
+    {comment_arg}
+  ) {{
+    totalResolved
   }}
 }}"""
-            try:
-                data = self._gql(mutation)
-                if data:
-                    return True
-            except TenableOTError as exc:
-                if "unknown" in str(exc).lower() or "field" in str(exc).lower():
-                    continue  # try next mutation name
-                raise
-        return False
+        data = self._gql(mutation)
+        return bool(data and (data.get("resolveFindings") or {}).get("totalResolved", 0) > 0)
+
+    def list_active_findings_for_ip(self, ip: str) -> list[dict]:
+        """Return active/resurfaced policy findings where ip appears as source or destination."""
+        safe_ip = ip.replace('"', "")
+        query = f"""{{
+  policyFindings(
+    filter: {{ field: srcIps, op: Contains, values: ["{safe_ip}"] }}
+    sort: [{{field: lastHitTime, direction: DescNullLast}}]
+    first: 10
+  ) {{
+    nodes {{ id status policyTitle lastHitTime }}
+  }}
+}}"""
+        try:
+            data = self._gql(query)
+            return data.get("policyFindings", {}).get("nodes", []) or []
+        except TenableOTError:
+            return []
 
     def list_sites(self) -> list[dict]:
         """Return the local ICP as a single-element list (compatible with multi-site interface)."""

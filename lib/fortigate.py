@@ -175,6 +175,21 @@ class FortiGateClient:
         log.info("Removed %s from FortiGate group %r.", to_remove, group_name)
         return {"status": "removed", "objects": to_remove, "group": group_name}
 
+    def list_addresses(self) -> list[dict]:
+        """Return all user-created address objects."""
+        body = self._req("GET", "firewall/address?format=name,type,subnet,fqdn,comment")
+        return body.get("results", []) if isinstance(body, dict) else []
+
+    def list_addrgrps(self) -> list[dict]:
+        """Return all address groups."""
+        body = self._req("GET", "firewall/addrgrp?format=name,member,comment")
+        return body.get("results", []) if isinstance(body, dict) else []
+
+    def list_policies(self) -> list[dict]:
+        """Return all firewall policies."""
+        body = self._req("GET", "firewall/policy")
+        return body.get("results", []) if isinstance(body, dict) else []
+
     def list_addrgrp_members(self, group_name: str) -> list[dict]:
         """Return list of {name, ip} dicts for current group members."""
         grp = self.get_addrgrp(group_name)

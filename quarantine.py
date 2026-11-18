@@ -325,6 +325,135 @@ def cmd_create_group(args) -> None:
         sys.exit(1)
 
 
+def cmd_sync_from_fgt(args) -> None:
+    """Read FortiGate address objects, groups, and policies → write into FortiManager ADOM."""
+    print("\nSyncing FortiGate config → FortiManager…\n")
+
+    fgt = _build_fgt_client()
+    with _build_fmg_client() as fmg:
+
+        # ── 1. Address objects ────────────────────────────────────────────────
+        print("  [1/3] Address objects…")
+        BUILTIN = {"all", "none", "FIREWALL_AUTH_PORTAL_ADDRESS"}
+        addrs = fgt.list_addresses()
+        created = skipped = already = 0
+        for a in addrs:
+            name = a.get("name", "")
+            if not name or name in BUILTIN or name.startswith("FABRIC_") or name.startswith("g-") or name.startswith("wildcard"):
+                skipped += 1
+                continue
+            path = fmg._obj_path(f"firewall/address/{name}")
+            try:
+                fmg._rpc("get", path)
+                already += 1
+                continue
+            except Exception:
+                pass
+            obj: dict = {"name": name, "comment": a.get("comment", "")}
+            t = a.get("type", "ipmask")
+            if t == "ipmask":
+                subnet = a.get("subnet", "")
+                if not subnet:
+                    skipped += 1; continue
+                obj.update({"type": "ipmask", "subnet": subnet})
+            elif t == "fqdn":
+                obj.update({"type": "fqdn", "fqdn": a.get("fqdn", "")})
+            else:
+                skipped += 1; continue
+            try:
+                fmg._rpc("add", fmg._obj_path("firewall/address"), obj)
+                created += 1
+            except Exception as exc:
+                print(f"       ! addr {name!r}: {exc}")
+                skipped += 1
+        print(f"       created={created}  already={already}  skipped={skipped}")
+
+        # ── 2. Address groups ─────────────────────────────────────────────────
+        print("  [2/3] Address groups…")
+        grps = fgt.list_addrgrps()
+        created = skipped = already = 0
+        for g in grps:
+            name = g.get("name", "")
+            if not name or name in BUILTIN:
+                skipped += 1; continue
+            members = [m.get("name", "") for m in (g.get("member") or []) if isinstance(m, dict)]
+            members = [m for m in members if m]
+            if not members:
+                members = ["none"]
+            path = fmg._obj_path(f"firewall/addrgrp/{name}")
+            try:
+                fmg._rpc("get", path)
+                # Update existing group members
+                try:
+                    fmg._rpc("update", path, {"member": members})
+                    already += 1
+                except Exception:
+                    already += 1
+                continue
+            except Exception:
+                pass
+            try:
+                fmg._rpc("add", fmg._obj_path("firewall/addrgrp"), {
+                    "name": name, "member": members, "comment": g.get("comment", ""),
+                })
+                created += 1
+            except Exception as exc:
+                print(f"       ! grp {name!r}: {exc}")
+                skipped += 1
+        print(f"       created={created}  updated={already}  skipped={skipped}")
+
+        # ── 3. Policies ───────────────────────────────────────────────────────
+        print("  [3/3] Firewall policies…")
+        pkgs = fmg.get_policy_packages()
+        if not pkgs:
+            print("       ! No policy packages in FortiManager — skipping policies.")
+            print("         Create a package in FortiManager first, then re-run --sync-from-fgt.")
+        else:
+            pkg = pkgs[0]
+            print(f"       Using package: {_c(pkg, _BOLD)}")
+            base = f"/pm/config/adom/{fmg.adom}/pkg/{pkg}/firewall/policy"
+            try:
+                existing_policies = fmg._rpc("get", base) or []
+                existing_names = {p.get("name", "") for p in (existing_policies if isinstance(existing_policies, list) else [])}
+            except Exception:
+                existing_names = set()
+
+            policies = fgt.list_policies()
+            created = skipped = already = 0
+            for p in policies:
+                name = p.get("name", "") or f"policy-{p.get('policyid','')}"
+                if name in existing_names:
+                    already += 1; continue
+                def _names(lst): return [x.get("name", "") for x in (lst or []) if isinstance(x, dict) and x.get("name")]
+                obj = {
+                    "name": name,
+                    "srcintf":    _names(p.get("srcintf")),
+                    "dstintf":    _names(p.get("dstintf")),
+                    "srcaddr":    _names(p.get("srcaddr")),
+                    "dstaddr":    _names(p.get("dstaddr")),
+                    "service":    _names(p.get("service")) or ["ALL"],
+                    "action":     p.get("action", "deny"),
+                    "schedule":   _names(p.get("schedule")) or ["always"],
+                    "logtraffic": p.get("logtraffic", "utm"),
+                    "status":     p.get("status", "enable"),
+                    "comments":   p.get("comments", ""),
+                }
+                # skip if any critical field is empty
+                if not obj["srcintf"] or not obj["dstintf"] or not obj["srcaddr"] or not obj["dstaddr"]:
+                    skipped += 1; continue
+                try:
+                    fmg._rpc("add", base, obj)
+                    created += 1
+                    print(f"       + {name}")
+                except Exception as exc:
+                    print(f"       ! policy {name!r}: {exc}")
+                    skipped += 1
+            print(f"       created={created}  already={already}  skipped={skipped}")
+
+    _ok("Sync complete — FortiGate config is now in FortiManager.")
+    print(f"  {_c('⚠', _YLW)}  In FortiManager: move OT-Quarantine-Block policies to the TOP of package '{pkgs[0] if pkgs else 'default'}'.\n")
+
+
 def cmd_events(args) -> None:
     """Interactive event browser — pick a finding from the last N events."""
     limit = getattr(args, "limit", 20)
@@ -444,6 +573,7 @@ def _cmd_release_fmg(ip, group_name) -> None:
         _do_auto_install(fmg)
     _box("Released", [f"IP address : {_c(ip, _BOLD)}", f"Group      : {group_name}",
                       f"FortiManager: {_get('FMG_URL')}"], _YLW)
+    _offer_resolve_findings_for_ip(ip)
 
 
 def _cmd_release_fgt(ip, group_name) -> None:
@@ -658,21 +788,54 @@ def _quarantine_via_fgt(ip: str, asset_name: str, group_name: str, finding_id: s
     _offer_resolve_finding(finding_id)
 
 
-def _offer_resolve_finding(finding_id: str) -> None:
+def _offer_resolve_finding(finding_id: str, comment: str | None = None) -> None:
     if not finding_id:
         return
     print()
-    ans = input(f"  Resolve this finding in Tenable OT Security? [y/N] ").strip().lower()
-    if ans in ("y", "yes"):
+    ans = input("  Resolve this finding in Tenable OT Security? [y/N] ").strip().lower()
+    if ans not in ("y", "yes"):
+        return
+    if comment is None:
+        comment = input("  Comment (optional, press Enter to skip): ").strip() or None
+    try:
+        ot = _build_ot_client()
+        ok = ot.resolve_finding(finding_id, comment=comment)
+        if ok:
+            _ok("Finding resolved in Tenable OT Security.")
+        else:
+            print(f"  {_c('!', _YLW)} Finding not found or already resolved.")
+    except Exception as exc:
+        print(f"  {_c('!', _YLW)} Could not resolve finding: {exc}")
+
+
+def _offer_resolve_findings_for_ip(ip: str) -> None:
+    """After a release, offer to resolve active OT findings for this IP with an optional comment."""
+    try:
+        ot = _build_ot_client()
+        findings = ot.list_active_findings_for_ip(ip)
+    except Exception:
+        return
+    if not findings:
+        return
+    print(f"\n  {_c(str(len(findings)), _BOLD)} active finding(s) in Tenable OT for {ip}:")
+    for f in findings[:5]:
+        print(f"    • {f.get('policyTitle','?')}  [{f.get('id','')}]")
+    print()
+    ans = input("  Resolve these findings in Tenable OT Security? [y/N] ").strip().lower()
+    if ans not in ("y", "yes"):
+        return
+    comment = input("  Comment (optional, press Enter to skip): ").strip() or None
+    resolved = 0
+    for f in findings:
         try:
-            ot = _build_ot_client()
-            ok = ot.resolve_finding(finding_id)
-            if ok:
-                _ok("Finding resolved in Tenable OT Security.")
-            else:
-                print(f"  {_c('!', _YLW)} Could not resolve finding — the appliance may not support this operation.")
-        except Exception as exc:
-            print(f"  {_c('!', _YLW)} Could not resolve finding: {exc}")
+            if ot.resolve_finding(f["id"], comment=comment):
+                resolved += 1
+        except Exception:
+            pass
+    if resolved:
+        _ok(f"Resolved {resolved} finding(s) in Tenable OT Security.")
+    else:
+        print(f"  {_c('!', _YLW)} No findings could be resolved.")
 
 
 # ── Client factories ──────────────────────────────────────────────────────────
@@ -743,6 +906,8 @@ def main() -> None:
                         help="With --setup-fm: 'group' only, or 'policies' (default)")
     parser.add_argument("--setup-fw", action="store_true",
                         help="(FortiGate mode) Create quarantine address group on the firewall")
+    parser.add_argument("--sync-from-fgt", action="store_true",
+                        help="(FMG mode) Import FortiGate address objects, groups, and policies into FortiManager")
     parser.add_argument("--config", metavar="FILE",
                         help="Path to .env config file (default: .env in script directory)")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -761,6 +926,8 @@ def main() -> None:
         cmd_setup_fm(args)
     elif args.setup_fw:
         cmd_setup_fw(args)
+    elif args.sync_from_fgt:
+        cmd_sync_from_fgt(args)
     elif args.create_group:
         cmd_create_group(args)
     elif args.release is not None:
