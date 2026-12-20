@@ -162,7 +162,7 @@ else
         apt-get update -qq
         apt-get install -y -qq ca-certificates curl gnupg
         install -m 0755 -d /etc/apt/keyrings
-        curl -fsSL https://download.docker.com/linux/$(. /etc/os-release && echo "$ID")/gpg \
+        curl -fsSL "https://download.docker.com/linux/$(. /etc/os-release && echo "$ID")/gpg" \
             | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
         echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
             https://download.docker.com/linux/$(. /etc/os-release && echo "$ID") \
@@ -248,7 +248,7 @@ mkdir -p "$INSTALL_DIR"
 # developer's .env (live credentials), .venv, decks and scratch scripts into
 # /opt — and failed outright when re-run from $INSTALL_DIR itself.
 if [[ "$(cd "$SOURCE_DIR" && pwd -P)" != "$(cd "$INSTALL_DIR" && pwd -P)" ]]; then
-    rm -rf "$INSTALL_DIR/lib"
+    rm -rf "${INSTALL_DIR:?}/lib"
     cp -r "$SOURCE_DIR/quarantine.py" "$SOURCE_DIR/lib" "$SOURCE_DIR/Dockerfile" "$INSTALL_DIR/"
     for f in config.example.env requirements.txt README.md; do
         [[ -f "$SOURCE_DIR/$f" ]] && cp "$SOURCE_DIR/$f" "$INSTALL_DIR/"
@@ -411,7 +411,7 @@ echo
 
 # Shared defaults
 FMG_URL=""; FMG_USERNAME=""; FMG_PASSWORD=""; FMG_API_KEY=""; FMG_ADOM="root"
-FMG_DEVICE_NAME=""; FMG_QUARANTINE_GROUP="OT-Quarantine"; FMG_AUTO_INSTALL="false"; FMG_PUSH_MODE="fortimanager"
+FMG_QUARANTINE_GROUP="OT-Quarantine"; FMG_AUTO_INSTALL="false"; FMG_PUSH_MODE="fortimanager"
 FMG_WORKSPACE="auto"; PROV_MANUAL=""; FMG_TARGETS=""
 WATCH_ENABLED="false"; WATCH_MODE="approve"; WATCH_MIN_SEVERITY="High"; WATCH_WEBHOOK_URL=""
 OT_SYSLOG_ENABLED="false"; OT_SYSLOG_APPROVE_PORT="5514"; OT_SYSLOG_AUTO_PORT="5515"
