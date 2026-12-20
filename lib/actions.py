@@ -5,8 +5,13 @@ applies the same safety rules: IP validation, protected IPs, FortiManager worksp
 locking, the pending-change guard and an honest report of whether the change is
 actually active on the firewall.
 
+Targets in FortiManager mode: every FortiGate VDOM whose policy package contains the
+quarantine deny rules (directly or through the '<group>-Rules' policy block) — found
+automatically — or the explicit list in FMG_TARGETS. Each target is checked and installed
+on its own; the change counts as enforced only when every target has it.
+
 Push behaviour in FortiManager mode (FMG_PUSH_MODE):
-  fortimanager (default)  install from FortiManager to the device. Guarded: if the device
+  fortimanager (default)  install from FortiManager to each target. Guarded: if a device
                           already had other pending changes, or the FortiGate is out of sync,
                           the push is held (FMG_PUSH_GUARD=strict) because an install would
                           carry those changes too.
@@ -25,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import config
-from .fortimanager import FortiManagerError
+from .fortimanager import FortiManagerError, Target
 from .fortigate import FortiGateError
 from .netutil import parse_ipv4, protected_reason
 
@@ -46,14 +51,27 @@ class Outcome:
     enforced: bool              # True only when the firewall is confirmed to have the change
     push: str                   # done | warning | verify_mismatch | direct | skipped | held | blocked |
                                 # timeout | error | no_device | no_task | n/a
+                                # (several targets: the worst state; per target in .targets)
     detail: str = ""
     objects: list = field(default_factory=list)
-    device: str = ""
+    device: str = ""            # target label(s), comma separated
     backend: str = ""
+    targets: list = field(default_factory=list)     # [TargetResult] in FortiManager mode
 
     @property
     def changed(self) -> bool:
         return self.status in ("added", "removed")
+
+
+@dataclass
+class TargetResult:
+    target: Target
+    push: str
+    detail: str = ""
+
+    @property
+    def enforced(self) -> bool:
+        return self.push in _OK_STATES
 
 
 Notify = Optional[Callable[[str], None]]
@@ -86,7 +104,7 @@ def quarantine(ip: str, asset_name: str = "", finding_id: str = "", *,
         else:
             out = _apply_fmg(
                 "QUARANTINE", ip,
-                change=lambda fmg: fmg.add_to_quarantine_group(ip, group, asset_name, finding_id),
+                change=lambda fmg, t: fmg.add_to_quarantine_group(ip, group, asset_name, finding_id, targets=t),
                 direct=lambda fgt: fgt.add_to_addrgrp(ip, group, asset_name, finding_id),
                 push_anyway=push_anyway, notify=notify,
             )
@@ -114,7 +132,7 @@ def release(ip: str, *, push_anyway: bool = False, notify: Notify = None, actor:
         else:
             out = _apply_fmg(
                 "RELEASE", ip,
-                change=lambda fmg: fmg.remove_from_quarantine_group(ip, group),
+                change=lambda fmg, t: fmg.remove_from_quarantine_group(ip, group, targets=t),
                 direct=lambda fgt: fgt.remove_from_addrgrp(ip, group),
                 push_anyway=push_anyway, notify=notify,
             )
@@ -127,22 +145,42 @@ def release(ip: str, *, push_anyway: bool = False, notify: Notify = None, actor:
 
 
 def push_now(action: str, ip: str, *, notify: Notify = None, actor: str = "") -> Outcome:
-    """Install a previously held change, accepting that other pending changes go along."""
+    """Install a previously held change, accepting that other pending changes go along.
+    Targets whose package is (nearly) empty stay blocked."""
     status = "added" if action == "QUARANTINE" else "removed"
     try:
         with config.build_fmg() as fmg, fmg.workspace(config.get("FMG_WORKSPACE", "auto")):
-            device = fmg._get_device_name()
-            empty = _empty_package(fmg, device, action, ip)
-            if empty:
-                return Outcome(action, ip, status, False, "blocked", device=device,
-                               backend="FortiManager", detail=_blocked_detail(empty))
-            state = _install(fmg, device, notify)
+            targets = resolve_targets(fmg)
+            results = []
+            for t in targets:
+                empty = _empty_package(fmg, t, action, ip)
+                if empty:
+                    results.append(TargetResult(t, "blocked", _blocked_detail(empty)))
+                else:
+                    state = _install(fmg, t, notify)
+                    results.append(TargetResult(t, state, _state_detail(state, t.label)))
     except (FortiManagerError, config.ConfigError) as exc:
         raise ActionError(str(exc)) from exc
-    log.info("%s: ip=%s push=%s (forced, including other pending changes) actor=%s", action, ip, state, actor)
-    return Outcome(action, ip, status,
-                   state in _OK_STATES, state, device=device, backend="FortiManager",
-                   detail=_state_detail(state, device))
+    out = Outcome(action, ip, status, False, "n/a", backend="FortiManager")
+    _summarise(out, targets, results)
+    log.info("%s: ip=%s push=%s targets=%s (forced, including other pending changes) actor=%s",
+             action, ip, out.push, _target_log(results), actor)
+    return out
+
+
+def resolve_targets(fmg) -> list:
+    """FMG_TARGETS / FMG_DEVICE_NAME if set, else every target whose package has the quarantine rules."""
+    spec = config.target_spec()
+    if spec:
+        out = []
+        for dev, vdom in spec:
+            try:
+                pkg = fmg.device_package(dev, vdom) or ""
+            except FortiManagerError:
+                pkg = ""
+            out.append(Target(dev, vdom, pkg))
+        return out
+    return fmg.quarantine_targets(config.group_name())
 
 
 # ── internals ─────────────────────────────────────────────────────────────────
@@ -160,21 +198,26 @@ def _apply_fmg(action: str, ip: str, *, change, direct, push_anyway: bool, notif
     guard = config.get("FMG_PUSH_GUARD", "strict").lower()
     if push_mode == "direct" and auto and not config.fgt_configured():
         raise ActionError("FMG_PUSH_MODE=direct needs FGT_URL and FGT_API_KEY (or FGT_USERNAME/FGT_PASSWORD).")
+    installing = auto and push_mode != "direct"
 
     with config.build_fmg() as fmg:
-        device = fmg._get_device_name()
-        out = Outcome(action, ip, "", False, "n/a", device=device, backend="FortiManager")
+        targets = resolve_targets(fmg)
+        out = Outcome(action, ip, "", False, "n/a", backend="FortiManager",
+                      device=", ".join(t.label for t in targets))
 
-        # Check BEFORE our change: afterwards the device is "modified" because of us.
-        pending = None
-        if auto and push_mode != "direct" and guard != "off" and device:
-            pending = fmg.device_pending_reason(device)
-            if pending:
-                log.warning("%s: ip=%s device=%s pre-check: %s", action, ip, device, pending)
-        empty = _empty_package(fmg, device, action, ip) if auto and push_mode != "direct" else None
+        # Check BEFORE our change: afterwards the devices are "modified" because of us.
+        pending, empty = {}, {}
+        if installing:
+            for t in targets:
+                if guard != "off":
+                    reason = fmg.device_pending_reason(t.device)
+                    if reason:
+                        log.warning("%s: ip=%s target=%s pre-check: %s", action, ip, t.label, reason)
+                        pending[t] = reason
+                empty[t] = _empty_package(fmg, t, action, ip)
 
         with fmg.workspace(config.get("FMG_WORKSPACE", "auto")) as ws:
-            res = change(fmg)
+            res = change(fmg, tuple(targets))
             out.status = res["status"]
             out.objects = res.get("objects") or [res.get("object", "")]
             if not out.changed:
@@ -184,40 +227,78 @@ def _apply_fmg(action: str, ip: str, *, change, direct, push_anyway: bool, notif
             if not auto:
                 out.push = "skipped"
                 out.detail = "FMG_AUTO_INSTALL=false — the change is only in FortiManager."
-            elif push_mode == "direct":
+                return out
+            if push_mode == "direct":
                 if notify:
-                    notify(f"Pushing only the quarantine objects directly to the FortiGate…")
+                    notify("Pushing only the quarantine objects directly to the FortiGate…")
                 try:
                     direct(config.build_fgt())
                     out.push, out.enforced = "direct", True
                 except (FortiGateError, config.ConfigError) as exc:
                     out.push, out.detail = "error", f"Direct push to FortiGate failed: {exc}"
-            elif empty:
-                out.push, out.detail = "blocked", _blocked_detail(empty)
-            elif pending and not pending.startswith("unknown") and guard == "strict" and not push_anyway:
-                out.push = "held"
-                out.detail = (f"Not pushed: {pending}. Installing now would push those changes too. "
-                              f"Review them in FortiManager, or push anyway.")
-            else:
-                state = _install(fmg, device, notify)
-                out.push, out.enforced = state, state in _OK_STATES
-                out.detail = _state_detail(state, device)
-                if pending and out.enforced:
-                    out.detail += f" Note: {pending}."
+                return out
+            if not targets:
+                out.push = "no_device"
+                out.detail = _state_detail("no_device", "")
+                return out
+
+            results = []
+            for t in targets:
+                why = pending.get(t)
+                if empty.get(t):
+                    results.append(TargetResult(t, "blocked", _blocked_detail(empty[t])))
+                elif why and not why.startswith("unknown") and guard == "strict" and not push_anyway:
+                    results.append(TargetResult(t, "held", (
+                        f"Not pushed: {why}. Installing now would push those changes too. "
+                        f"Review them in FortiManager, or push anyway.")))
+                else:
+                    state = _install(fmg, t, notify)
+                    detail = _state_detail(state, t.label)
+                    if why and state in _OK_STATES:
+                        detail += f" Note: {why}."
+                    results.append(TargetResult(t, state, detail))
+            _summarise(out, targets, results)
     return out
 
 
-def _empty_package(fmg, device: str, action: str, ip: str) -> Optional[str]:
-    """Reason to block the install because the device's policy package is (nearly) empty."""
-    if not device or not config.flag("FMG_EMPTY_PACKAGE_GUARD", default=True):
+# Order used to report the overall state of several targets: the first match wins.
+_SEVERITY = ("blocked", "error", "aborted", "cancelled", "timeout", "no_task", "no_device", "held",
+             "verify_mismatch", "warning", "done")
+
+
+def _summarise(out: Outcome, targets: list, results: list) -> None:
+    out.targets = results
+    out.device = ", ".join(t.label for t in targets)
+    if not results:
+        out.push, out.enforced, out.detail = "no_device", False, _state_detail("no_device", "")
+        return
+    states = [r.push for r in results]
+    out.enforced = all(r.enforced for r in results)
+    out.push = next((s for s in _SEVERITY if s in states), states[0])
+    if len(results) == 1:
+        out.detail = results[0].detail
+    else:
+        ok = sum(r.enforced for r in results)
+        out.detail = (f"{ok} of {len(results)} firewalls have the change. "
+                      + " | ".join(f"{r.target.label}: {r.detail}" for r in results))
+
+
+def _target_log(results: list) -> str:
+    return ",".join(f"{r.target.label}={r.push}" for r in results) or "-"
+
+
+def _empty_package(fmg, target: Target, action: str, ip: str) -> Optional[str]:
+    """Reason to block the install because the target's policy package is (nearly) empty."""
+    if not config.flag("FMG_EMPTY_PACKAGE_GUARD", default=True):
         return None
-    reason = fmg.empty_package_reason(device, config.group_name())
+    reason = fmg.empty_package_reason(target.device, config.group_name(), vdom=target.vdom,
+                                      package=target.package)
     if not reason:
         return None
     if reason.startswith("unknown"):
-        log.warning("%s: ip=%s device=%s empty-package check skipped: %s", action, ip, device, reason)
+        log.warning("%s: ip=%s target=%s empty-package check skipped: %s", action, ip, target.label, reason)
         return None
-    log.error("%s: ip=%s device=%s push BLOCKED: %s", action, ip, device, reason)
+    log.error("%s: ip=%s target=%s push BLOCKED: %s", action, ip, target.label, reason)
     return reason
 
 
@@ -226,12 +307,12 @@ def _blocked_detail(reason: str) -> str:
             f"FortiGate's policies) and install it there, or use FMG_PUSH_MODE=direct.")
 
 
-def _install(fmg, device: str, notify: Notify) -> str:
+def _install(fmg, target: Target, notify: Notify) -> str:
     timeout = config.number("FMG_INSTALL_TIMEOUT", 90)
     if notify:
-        notify(f"Pushing config to {device or 'managed FortiGate'} (waiting up to {timeout}s)…")
+        notify(f"Pushing config to {target.label} (waiting up to {timeout}s)…")
     try:
-        return fmg.install_device_and_wait(device_name=device, timeout=timeout)
+        return fmg.install_device_and_wait(device_name=target.device, vdom=target.vdom, timeout=timeout)
     except FortiManagerError as exc:
         log.error("install failed: %s", exc)
         return "error"
@@ -244,6 +325,7 @@ def _state_detail(state: str, device: str) -> str:
         "warning": f"Config pushed to {label} with warnings — review the task in FortiManager.",
         "verify_mismatch": f"Config pushed to {label}; FortiManager's verification step complained — review the task.",
         "timeout": f"Push to {label} did not finish in time. Check Task Monitor before assuming it is active.",
-        "no_device": "No managed FortiGate found in the ADOM. Set FMG_DEVICE_NAME.",
+        "no_device": ("No FortiGate gets the quarantine rules: no policy package assigned to a device "
+                      "contains them. Run --setup-fm, or set FMG_TARGETS."),
         "no_task": f"FortiManager returned no install task for {label}; the push cannot be confirmed.",
     }.get(state, f"Push to {label} FAILED (state: {state}). The change is NOT active on the firewall.")

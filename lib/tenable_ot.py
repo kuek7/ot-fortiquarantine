@@ -263,6 +263,7 @@ class TenableOTClient:
       status
       policyTitle
       lastHitTime
+      resolvedOn
       srcIps
       dstIps
     }
@@ -270,6 +271,71 @@ class TenableOTClient:
 }""" % max(1, min(int(limit), 500))
         data = self._gql(query)
         return (data.get("policyFindings") or {}).get("nodes") or []
+
+    def get_event_by_log_id(self, log_id: int) -> Optional[dict]:
+        """The raw policy event with this log ID (CEF 'externalId' in syslog), or None.
+
+        Used to verify a syslog message: only events that really exist on the appliance
+        are acted on, so a forged syslog packet cannot trigger a quarantine.
+        """
+        query = """query($f: EventsExpressionsParams) {
+  events(first: 1, filter: $f) {
+    nodes { id logId findingId type severity time srcIP dstIP policy { id title } }
+  }
+}"""
+        data = self._gql(query, {"f": {"field": "logId", "op": "Equal", "values": int(log_id)}})
+        nodes = (data.get("events") or {}).get("nodes") or []
+        node = nodes[0] if nodes else None
+        if node and str(node.get("logId")) != str(int(log_id)):
+            return None                                  # filter ignored by the server: never guess
+        return node
+
+    # ── Syslog servers (policy actions) ───────────────────────────────────────
+
+    def list_syslog_servers(self) -> list[dict]:
+        data = self._gql("{ syslogServers { nodes { id name protocol address port tlsEnabled "
+                         "policies { nodes { id title } } } } }")
+        return (data.get("syslogServers") or {}).get("nodes") or []
+
+    def ensure_syslog_server(self, name: str, address: str, port: int, *, tls: bool = False,
+                             ca_cert: str = "") -> tuple[dict, str]:
+        """Create or update the syslog server *name*. Returns (server, 'created'|'updated'|'unchanged').
+
+        TCP is used: Tenable OT keeps the connection open, and UDP can lose events.
+        """
+        args = {"name": name, "protocol": "TCP", "address": address, "port": int(port),
+                "keepAlive": True, "caching": True, "tlsEnabled": bool(tls), "caCert": ca_cert or None}
+        sig = ("$name: String!, $protocol: String!, $address: String!, $port: Int!, $keepAlive: Boolean, "
+               "$caching: Boolean, $tlsEnabled: Boolean, $caCert: String")
+        call = ("name: $name, protocol: $protocol, address: $address, port: $port, keepAlive: $keepAlive, "
+                "caching: $caching, tlsEnabled: $tlsEnabled, caCert: $caCert")
+        fields = "id name protocol address port tlsEnabled"
+        current = next((x for x in self.list_syslog_servers() if x.get("name") == name), None)
+        if current is None:
+            data = self._gql(f"mutation({sig}) {{ newSyslogServer({call}) {{ {fields} }} }}", args)
+            return data["newSyslogServer"], "created"
+        if (current.get("address"), current.get("port"), str(current.get("protocol")).upper(),
+                bool(current.get("tlsEnabled"))) == (address, int(port), "TCP", bool(tls)):
+            return current, "unchanged"
+        data = self._gql(f"mutation($id: ID!, {sig}) {{ setSyslogServer(id: $id, {call}) {{ {fields} }} }}",
+                         {"id": current["id"], **args})
+        return data["setSyslogServer"], "updated"
+
+    def test_syslog_server(self, server_id: str) -> None:
+        """Ask Tenable OT to send a test message to the server."""
+        self._gql("mutation($id: ID!) { testSyslogServer(id: $id) { id } }", {"id": server_id})
+
+    def get_finding_state(self, finding_id: str) -> Optional[dict]:
+        """Status of one policy finding (policy violation), or None if it does not exist."""
+        safe_id = str(finding_id).replace('"', "")
+        query = """{
+  policyFindings(filter: {field: id, op: Equal, values: ["%s"]}, first: 1) {
+    nodes { id status severity policyTitle firstHitTime lastHitTime resolvedOn }
+  }
+}""" % safe_id
+        data = self._gql(query)
+        nodes = (data.get("policyFindings") or {}).get("nodes") or []
+        return nodes[0] if nodes and nodes[0].get("id") == safe_id else None
 
     def resolve_finding(self, finding_id: str, comment: str | None = None) -> bool:
         """Resolve a policy finding in OT Security by ID. Returns True if resolved."""

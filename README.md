@@ -11,7 +11,9 @@ ot-quarantine --release            # browse quarantined devices and release one
 ot-quarantine --release 10.0.0.42  # release a specific IP immediately
 ```
 
-Or let it watch Tenable OT Security and ask an operator for approval:
+Or let Tenable OT Security trigger it: add the tool's syslog server as an action to the
+policies you want automated, and violations are queued for approval (or quarantined
+automatically):
 
 ```
 ot-quarantine --pending            # quarantines waiting for approval
@@ -20,8 +22,8 @@ ot-quarantine --reject <ID> --reason "lab test"
 ```
 
 The tool adds the asset's IP to a quarantine address group in FortiManager (or directly on a
-FortiGate) and pushes the change to the firewall — with safety checks so a push never carries
-more than intended.
+FortiGate) and pushes the change to **every FortiGate that carries the quarantine rules** —
+with safety checks so a push never carries more than intended.
 
 ---
 
@@ -33,11 +35,11 @@ Tenable OT Security  →  ot-quarantine  →  FortiManager  →  FortiGate
                                           + policy push)      blocks traffic)
 ```
 
-1. Fetches the finding's source IP from Tenable OT Security (GraphQL API)
+1. Fetches the finding's asset and IP from Tenable OT Security (GraphQL API)
 2. Refuses protected addresses (management IPs, `PROTECTED_IPS`)
 3. Creates a /32 host address object in FortiManager
 4. Adds it to the quarantine address group (e.g. `OT-Quarantine`)
-5. Pushes the change to the FortiGate (see [Pushing to the FortiGate](#pushing-to-the-fortigate))
+5. Pushes the change to every target FortiGate (see [Pushing to the FortiGate](#pushing-to-the-fortigate))
 
 Release reverses steps 3–5 and removes the address object.
 
@@ -85,11 +87,13 @@ The installer:
   server; if another server owns it, it is left untouched and `ot-quarantine-api-<ip>` (e.g.
   `ot-quarantine-api-10-0-0-52`) is created instead, so the other installation keeps working
 - Asks how changes reach the firewall (FortiManager install, direct push, or manual)
-- Optionally enables watch mode and notifications
+- Asks which FortiGates receive quarantines (default: every one whose package has the rules)
+- Optionally enables automation: the syslog trigger (recommended) or polling, plus notifications
+- Generates the FortiManager API key itself over SSH with the admin login (manual fallback)
 - Writes `config.env` (chmod 600, never world-readable)
 - Builds and starts the Docker container, with a systemd service so it survives reboots
 - Installs the `ot-quarantine` command system-wide
-- Optionally runs `--setup-fm` to create the address group and deny policies in FortiManager
+- Optionally runs `--setup-fm` (address group + quarantine rules) and `--setup-ot-syslog`
 
 ### Release builds and offline install
 
@@ -107,37 +111,47 @@ findings with an available fix abort the build unless `--allow-vulns` is given.
 
 The tool needs:
 1. An **address group** (default: `OT-Quarantine`) — holds quarantined IPs
-2. Two **firewall policies** at the top of your policy package:
-   - `OT-Quarantine-Block` — source group → any, action Deny
-   - `OT-Quarantine-Inbound-Block` — any → source group, action Deny
-
-Create them automatically:
+2. The **quarantine rules**, defined once as the policy block `OT-Quarantine-Rules` (FortiManager 7.0+):
+   - `OT-Quarantine-Block` — group → any, action Deny
+   - `OT-Quarantine-Inbound-Block` — any → group, action Deny
+3. The block inserted at the **top** of the policy package of every FortiGate that should quarantine
 
 ```bash
-ot-quarantine --setup-fm                      # group + both policies
+ot-quarantine --setup-fm                      # group + policy block, pick the packages (default: all assigned)
+ot-quarantine --setup-fm --packages all       # same, without asking
+ot-quarantine --setup-fm --packages hall1,hall2
 ot-quarantine --setup-fm --fm-setup=group     # group only
-ot-quarantine --sync-from-fgt                 # import the FortiGate's objects and policies into FortiManager
+ot-quarantine --targets                       # which FortiGates / VDOMs get quarantines, and their state
+ot-quarantine --sync-from-fgt --packages <pkg>  # import a FortiGate's objects and policies into its package
 ```
 
-For FortiGate-direct mode use `ot-quarantine --setup-fw`.
+`--setup-fm` inserts the block at the top of each chosen package and moves it there if it is
+lower. Install the packages once in FortiManager afterwards; from then on the tool installs by itself.
 
-> **Important:** The deny policies must be at the **top** of your policy package so they take effect before any allow rules.
+**Which firewalls get a quarantine?** The packages decide: every FortiGate / VDOM whose policy
+package contains a deny rule for the group — directly or through the policy block — is a
+target. Add the block to a new FortiGate's package and it is protected too; nothing to change in
+the tool. To restrict it, set `FMG_TARGETS=fgt-hall1,fgt-hall2/ot`.
+
+For FortiGate-direct mode use `ot-quarantine --setup-fw`.
 
 ---
 
 ## Pushing to the FortiGate
 
 A FortiManager install pushes **everything** pending for the device, not only the quarantine
-change. `FMG_PUSH_MODE` decides how the change reaches the firewall:
+change. `FMG_PUSH_MODE` decides how the change reaches the firewalls:
 
 | `FMG_PUSH_MODE` | Behaviour |
 |---|---|
-| `fortimanager` (default) | Install from FortiManager, protected by the checks below |
+| `fortimanager` (default) | Install from FortiManager to **each target**, protected by the checks below |
 | `direct` | Write the change to FortiManager **and** push only the quarantine address object + group straight to the FortiGate REST API. Nothing else is installed. Needs `FGT_URL` + `FGT_API_KEY`. Recommended for single-FortiGate sites. |
 
 With `FMG_AUTO_INSTALL=false` nothing is pushed; the tool says so and exits with code 2.
 
-**Safety checks before an install from FortiManager**
+**Safety checks before an install from FortiManager** — run for every target on its own. A
+quarantine is reported as active only when **all** targets have it; the result lists each
+FortiGate (e.g. `1 of 2 firewalls have the change | fgt-a: pushed | fgt-b: held …`).
 
 | Check | Setting | What happens |
 |---|---|---|
@@ -149,10 +163,36 @@ The result always states honestly whether the change is **active on the firewall
 
 ---
 
-## Watch mode
+## Automation: syslog trigger (recommended)
 
-With `WATCH_ENABLED=true` the container polls Tenable OT Security and turns new findings into
-quarantine requests:
+Tenable OT pushes policy events to the tool. **You decide per policy** in Tenable OT by adding
+one of the tool's syslog servers as an action of the policy:
+
+| Syslog server in Tenable OT | Port | What happens with a violation of that policy |
+|---|---|---|
+| `ot-fortiquarantine (approval)` | `OT_SYSLOG_APPROVE_PORT` (5514) | Queued: `--pending`, `--approve <ID>`, `--reject <ID>` |
+| `ot-fortiquarantine (auto-quarantine)` | `OT_SYSLOG_AUTO_PORT` (5515) | Quarantined automatically (rate limit and criticality rules below) |
+
+Policies without such an action are never touched. Create both servers with
+`ot-quarantine --setup-ot-syslog --test` (the installer does it), set `OT_SYSLOG_ENABLED=true`.
+
+How a message is handled:
+1. Only senders in `OT_SYSLOG_ALLOWED` (default: the Tenable OT appliance) are accepted.
+2. The raw event's ID (CEF `externalId`) is **looked up through the Tenable OT API**. An event that
+   does not exist there is ignored — a forged syslog packet cannot quarantine anything.
+3. The decision is made on the event's **policy violation** (finding), not on the raw event: one
+   violation, however many raw events it collects, leads to one decision. Resolved violations are
+   ignored; when a violation **resurfaces** after being resolved it is decided again.
+4. Keep-alive messages are watched; a notification is sent when they stop for
+   `OT_SYSLOG_KEEPALIVE_MINUTES`.
+
+TLS (TCP) is supported with `OT_SYSLOG_TLS_CERT` / `OT_SYSLOG_TLS_KEY`. Run it in the foreground
+for testing: `ot-quarantine --syslog`.
+
+## Automation: polling (watch mode)
+
+With `WATCH_ENABLED=true` the container polls Tenable OT Security instead and turns new findings
+into quarantine requests:
 
 | `WATCH_MODE` | Behaviour |
 |---|---|
@@ -160,9 +200,9 @@ quarantine requests:
 | `auto` | Quarantine automatically |
 | `notify` | Only notify |
 
-Safety limits: `WATCH_MIN_SEVERITY`, `WATCH_NEVER_AUTO_CRITICALITY` (assets that always need approval),
-`WATCH_AUTO_MAX_PER_HOUR`, `WATCH_PENDING_HOURS`. On first start existing findings are only recorded
-(`WATCH_INCLUDE_EXISTING=false`).
+Safety limits (also used by the syslog trigger): `WATCH_NEVER_AUTO_CRITICALITY` (assets that always
+need approval), `WATCH_AUTO_MAX_PER_HOUR`, `WATCH_PENDING_HOURS`. Polling only: `WATCH_MIN_SEVERITY`,
+`WATCH_POLICIES`; on first start existing findings are only recorded (`WATCH_INCLUDE_EXISTING=false`).
 
 Notifications: audit log and syslog always; optionally a webhook (Slack, Teams, Mattermost, …) and e-mail via SMTP.
 
@@ -183,12 +223,13 @@ every setting; the most important ones:
 | `FMG_API_KEY` | API key of the FortiManager API user (preferred) |
 | `FMG_USERNAME`, `FMG_PASSWORD` | Fallback admin login, only used without `FMG_API_KEY` |
 | `FMG_ADOM` | FortiManager ADOM (default: `root`) |
-| `FMG_DEVICE_NAME` | FortiGate device name in FortiManager (strongly recommended with several devices) |
+| `FMG_TARGETS` | Restrict quarantines to these FortiGates (`dev` or `dev/vdom`, comma separated). Empty = every FortiGate whose package has the quarantine rules |
 | `FMG_QUARANTINE_GROUP` | Address group name (default: `OT-Quarantine`) |
 | `FMG_AUTO_INSTALL`, `FMG_PUSH_MODE`, `FMG_PUSH_GUARD`, `FMG_EMPTY_PACKAGE_GUARD`, `FMG_WORKSPACE` | See [Pushing to the FortiGate](#pushing-to-the-fortigate) |
-| `FGT_URL`, `FGT_API_KEY` | FortiGate (direct mode, direct push, or device matching) |
+| `FGT_URL`, `FGT_API_KEY` | FortiGate (direct mode or direct push) |
 | `PROTECTED_IPS` | IPs/CIDRs that must never be quarantined (management IPs are always protected) |
-| `WATCH_*`, `SMTP_*` | Watch mode and notifications |
+| `OT_SYSLOG_*` | Syslog trigger from Tenable OT |
+| `WATCH_*`, `SMTP_*` | Polling, automation limits and notifications |
 | `LOG_FILE`, `SYSLOG_*` | Audit log and SIEM forwarding |
 | `TLS_VERIFY`, `TLS_CA_FILE` | Certificate verification (default off for lab/self-signed certs) |
 
@@ -215,7 +256,8 @@ lib/
   fortimanager.py        FortiManager JSON-RPC client
   fortigate.py           FortiGate REST API client (direct mode and direct push)
   tenable_ot.py          Tenable OT Security GraphQL client
-  watch.py               watch mode: polling, approvals, auto-quarantine limits
+  watch.py               decisions, approvals, auto-quarantine limits, polling
+  syslog_trigger.py      syslog receiver: CEF parsing, API verification, one decision per violation
   notify.py              audit log, syslog, webhook and e-mail notifications
   provision.py           creates least-privilege API users on FortiManager / FortiGate
   netutil.py             IP validation, protected IPs, object naming, TLS contexts

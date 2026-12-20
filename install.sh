@@ -293,10 +293,10 @@ fi
 # Runs `quarantine.py --provision` in a throwaway container. The admin login is passed
 # on stdin (never in arguments or environment, so not visible in ps / docker inspect)
 # and is not stored. Sets PROV_KEY, PROV_WORKSPACE, PROV_HOST; returns 1 on failure.
-PROV_KEY=""; PROV_WORKSPACE=""; PROV_HOST=""
+PROV_KEY=""; PROV_WORKSPACE=""; PROV_HOST=""; PROV_USER=""
 _provision() {
     local kind="$1" url="$2" user="$3" pass="$4" scope="$5" out line err_log
-    PROV_KEY=""; PROV_WORKSPACE=""; PROV_HOST=""
+    PROV_KEY=""; PROV_WORKSPACE=""; PROV_HOST=""; PROV_USER=""
     err_log="$(mktemp)"
     _info "Creating the API user on the $([[ $kind == fmg ]] && echo FortiManager || echo FortiGate)…"
     if ! out=$(printf 'url=%s\nusername=%s\npassword=%s\nadom=%s\nvdom=%s\n' "$url" "$user" "$pass" "$scope" "$scope" \
@@ -313,7 +313,7 @@ _provision() {
             OTQ_API_KEY=*)       PROV_KEY="${line#*=}" ;;
             OTQ_WORKSPACE=*)     PROV_WORKSPACE="${line#*=}" ;;
             OTQ_TRUSTED_HOST=*)  PROV_HOST="${line#*=}" ;;
-            OTQ_USER=*)          _ok "API user:     ${line#*=}" ;;
+            OTQ_USER=*)          PROV_USER="${line#*=}"; _ok "API user:     ${PROV_USER}" ;;
             OTQ_PROFILE=*)       _ok "Admin profile: ${line#*=}" ;;
             OTQ_RIGHT=*)         echo -e "      ${DIM}${line#*=}${R}" ;;
             OTQ_WARNING=*)       _warn "${line#*=}" ;;
@@ -412,8 +412,9 @@ echo
 # Shared defaults
 FMG_URL=""; FMG_USERNAME=""; FMG_PASSWORD=""; FMG_API_KEY=""; FMG_ADOM="root"
 FMG_DEVICE_NAME=""; FMG_QUARANTINE_GROUP="OT-Quarantine"; FMG_AUTO_INSTALL="false"; FMG_PUSH_MODE="fortimanager"
-FMG_WORKSPACE="auto"; PROV_MANUAL=""
+FMG_WORKSPACE="auto"; PROV_MANUAL=""; FMG_TARGETS=""
 WATCH_ENABLED="false"; WATCH_MODE="approve"; WATCH_MIN_SEVERITY="High"; WATCH_WEBHOOK_URL=""
+OT_SYSLOG_ENABLED="false"; OT_SYSLOG_APPROVE_PORT="5514"; OT_SYSLOG_AUTO_PORT="5515"
 FGT_URL=""; FGT_USERNAME=""; FGT_PASSWORD=""; FGT_API_KEY=""
 PROTECTED_IPS=""
 
@@ -509,6 +510,51 @@ _choose "Authentication method:" \
     "Admin username + password  (stored in config.env; for FortiManager older than 7.2.2)"
 FMG_AUTH_CHOICE="$_REPLY"
 
+# Checks FMG_API_KEY against FortiManager; returns 0 if accepted.
+_verify_fmg_key() {
+    _info "Verifying FortiManager API key…"
+    FMG_LOGIN_RESP=$(printf 'Authorization: Bearer %s\n' "$FMG_API_KEY" | curl -sk --max-time 10 \
+        -X POST "${FMG_URL}/jsonrpc" -H "Content-Type: application/json" -H @- \
+        -d '{"id":1,"method":"get","params":[{"url":"/sys/status"}]}' 2>/dev/null || true)
+    if echo "$FMG_LOGIN_RESP" | grep -qE '"code": ?0[,}[:space:]]'; then
+        _ok "FortiManager API key verified."
+        return 0
+    elif [[ -z "$FMG_LOGIN_RESP" ]]; then
+        _warn "No response from FortiManager — check URL or network."
+    else
+        _warn "FortiManager rejected the key. Check the key, the API user's trusted hosts and JSON API access (Read-Write)."
+    fi
+    return 1
+}
+
+# Generates the API key of user $1 over SSH with the admin login already entered
+# (FortiManager offers key generation only on its CLI/GUI, not through the JSON API).
+# The password reaches ssh through SSH_ASKPASS — never on the command line. Sets FMG_API_KEY.
+_fmg_generate_key() {
+    local user="$1" host askpass known out key
+    command -v ssh &>/dev/null || { _warn "No ssh client on this host — generate the key manually."; return 1; }
+    host="${FMG_URL#*://}"; host="${host%%/*}"; host="${host%%:*}"
+    askpass="$(mktemp)"; known="$(mktemp)"
+    chmod 700 "$askpass"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$OTQ_SSH_PASS"\n' > "$askpass"
+    _info "Generating the API key for '${user}' on FortiManager (SSH ${host})…"
+    out=$(OTQ_SSH_PASS="$FMG_PASSWORD" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=none \
+          timeout 40 ssh -T -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known" \
+              -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o ConnectTimeout=10 \
+              -o LogLevel=ERROR "${FMG_USERNAME}@${host}" "execute api-user generate-key ${user}" \
+              </dev/null 2>&1 || true)
+    rm -f "$askpass" "$known"
+    key=$(grep -oE 'New API key: *[A-Za-z0-9]+' <<< "$out" | awk '{print $NF}' | head -n1)
+    if [[ -z "$key" ]]; then
+        _warn "Could not generate the key over SSH ($(tail -n1 <<< "$out" | tr -d '\r' | cut -c1-120))."
+        echo "    SSH must be allowed for this admin on the FortiManager interface — or generate it manually."
+        return 1
+    fi
+    FMG_API_KEY="$key"
+    _ok "API key generated (FortiManager shows a key only once — it goes straight into config.env)."
+    return 0
+}
+
 _ask_fmg_key() {
     _field "FortiManager — API Key  [5]" \
         "Key generated for the FortiManager API user. Input is hidden." \
@@ -517,21 +563,7 @@ _ask_fmg_key() {
         _ask_secret "API key"; FMG_API_KEY="$_REPLY"
         [[ -z "$FMG_API_KEY" ]] && { _warn "API key cannot be empty."; continue; }
         _no_squote "$FMG_API_KEY" || continue
-        _info "Verifying FortiManager API key…"
-        FMG_LOGIN_RESP=$(printf 'Authorization: Bearer %s\n' "$FMG_API_KEY" | curl -sk --max-time 10 \
-            -X POST "${FMG_URL}/jsonrpc" \
-            -H "Content-Type: application/json" \
-            -H @- \
-            -d '{"id":1,"method":"get","params":[{"url":"/sys/status"}]}' \
-            2>/dev/null || true)
-        if echo "$FMG_LOGIN_RESP" | grep -qE '"code": ?0[,}[:space:]]'; then
-            _ok "FortiManager API key verified."
-            break
-        elif [[ -z "$FMG_LOGIN_RESP" ]]; then
-            _warn "No response from FortiManager — check URL or network."
-        else
-            _warn "FortiManager rejected the key. Check the key, the API user's trusted hosts and JSON API access (Read-Write)."
-        fi
+        _verify_fmg_key && break
     done
 }
 
@@ -600,11 +632,14 @@ if [[ "$FMG_PROVISION" == "true" ]]; then
     fi
     if _provision fmg "$FMG_URL" "$FMG_USERNAME" "$FMG_PASSWORD" "$FMG_ADOM"; then
         [[ -n "$PROV_WORKSPACE" ]] && FMG_WORKSPACE="$PROV_WORKSPACE"
-        echo
-        echo -e "  ${BOLD}Last step — generate the API key on FortiManager${R} (FortiManager only shows a key once,"
-        echo -e "  so it cannot be read back through the API):"
-        while IFS= read -r step; do echo -e "    ${CYN}${step}${R}"; done <<< "$PROV_MANUAL"
-        _ask_fmg_key
+        if ! { _fmg_generate_key "${PROV_USER:-ot-quarantine-api}" && _verify_fmg_key; }; then
+            FMG_API_KEY=""
+            echo
+            echo -e "  ${BOLD}Generate the API key on FortiManager${R} (FortiManager only shows a key once,"
+            echo -e "  so it cannot be read back through the API):"
+            while IFS= read -r step; do echo -e "    ${CYN}${step}${R}"; done <<< "$PROV_MANUAL"
+            _ask_fmg_key
+        fi
         FMG_USERNAME=""; FMG_PASSWORD=""          # the admin login is not kept
         _ok "The admin password is not stored — config.env only holds the API key."
     else
@@ -637,61 +672,58 @@ if [[ -n "$FMG_API_KEY" ]]; then
     fi
 fi
 
-# 6 ── FortiGate device name in FortiManager ───────────────────────────────────
-_field "FortiManager — FortiGate Device Name  [7]" \
-    "The name of your FortiGate as it appears in FortiManager's Device Manager list." \
-    "Where to find it: FortiManager → Device Manager → 'Device Name' column."
+# 6 ── Which FortiGates get the quarantine ────────────────────────────────────
+_field "FortiManager — Firewalls  [7]" \
+    "The tool installs to every FortiGate whose policy package contains the quarantine rules." \
+    "Step 8 puts the rules (a policy block) into the packages you choose — no device names to type."
 
 if [[ -n "$FMG_SESSION" || -n "$FMG_API_KEY" ]]; then
-    _info "Querying FortiManager for registered FortiGate devices…"
+    _info "Reading policy packages and their installation targets…"
     ADOM_ESC="$(_json_esc "$FMG_ADOM")"
+    PKG_BODY="{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/pm/pkg/adom/${ADOM_ESC}\"}]"
     if [[ -n "$FMG_API_KEY" ]]; then
-        DEVICE_RESP=$(printf 'Authorization: Bearer %s\n' "$FMG_API_KEY" | curl -sk --max-time 10 \
-            -X POST "${FMG_URL}/jsonrpc" \
-            -H "Content-Type: application/json" \
-            -H @- \
-            -d "{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/dvmdb/adom/${ADOM_ESC}/device\",\"fields\":[\"name\"]}]}" \
-            2>/dev/null || true)
+        PKG_RESP=$(printf 'Authorization: Bearer %s\n' "$FMG_API_KEY" | curl -sk --max-time 10 \
+            -X POST "${FMG_URL}/jsonrpc" -H "Content-Type: application/json" -H @- \
+            -d "${PKG_BODY}}" 2>/dev/null || true)
     else
-        DEVICE_RESP=$(curl -sk --max-time 10 \
-            -X POST "${FMG_URL}/jsonrpc" \
-            -H "Content-Type: application/json" \
-            -d "{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/dvmdb/adom/${ADOM_ESC}/device\",\"fields\":[\"name\"]}],\"session\":\"${FMG_SESSION}\"}" \
-            2>/dev/null || true)
+        PKG_RESP=$(curl -sk --max-time 10 -X POST "${FMG_URL}/jsonrpc" -H "Content-Type: application/json" \
+            -d "${PKG_BODY},\"session\":\"${FMG_SESSION}\"}" 2>/dev/null || true)
         # Log the installer's session out again — leftover admin sessions count
         # against FortiManager's session limit.
         curl -sk --max-time 5 -X POST "${FMG_URL}/jsonrpc" -H "Content-Type: application/json" \
             -d "{\"id\":3,\"method\":\"exec\",\"params\":[{\"url\":\"/sys/logout\"}],\"session\":\"${FMG_SESSION}\"}" \
             &>/dev/null || true
+        FMG_SESSION=""
     fi
-    if command -v jq &>/dev/null; then
-        DEVICE_NAMES=$(echo "$DEVICE_RESP" | jq -r '.result[0].data[]?.name // empty' 2>/dev/null | sort || true)
+    # Installation targets look like {"name": "FGT", "vdom": "root"} — a hint list, no jq needed.
+    TARGET_LIST=$(echo "$PKG_RESP" | grep -oE '\{ ?"name": ?"[^"]+", ?"vdom": ?"[^"]+" ?\}' \
+        | sed -E 's/.*"name": ?"([^"]+)", ?"vdom": ?"([^"]+)".*/\1 \/ \2/' | sort -u || true)
+    if [[ -n "$TARGET_LIST" ]]; then
+        echo "  FortiGates with a policy package in ADOM '${FMG_ADOM}' (device / VDOM):"
+        while IFS= read -r t; do echo -e "    ${CYN}•${R} $t"; done <<< "$TARGET_LIST"
     else
-        # Without jq this also catches nested names (e.g. VDOMs) — it is only a hint list.
-        DEVICE_NAMES=$(echo "$DEVICE_RESP" | grep -oE '"name": ?"[^"]*"' | cut -d'"' -f4 | grep -v "^$" | sort -u || true)
-    fi
-    if [[ -n "$DEVICE_NAMES" ]]; then
-        echo "  Registered FortiGate devices in ADOM '${FMG_ADOM}':"
-        while IFS= read -r name; do echo -e "    ${CYN}•${R} $name"; done <<< "$DEVICE_NAMES"
-    else
-        _warn "Could not retrieve device list — enter the name manually."
+        _warn "No policy package is assigned to a FortiGate yet (or the list could not be read)."
+        echo "    Assign a package to your FortiGate(s) in FortiManager before Step 8."
     fi
 fi
-
-while true; do
-    _ask "Device name" ""; FMG_DEVICE_NAME="$_REPLY"
-    if [[ -z "$FMG_DEVICE_NAME" ]]; then
-        _warn "Device name cannot be empty."
-        echo -e "  ${DIM}Find it in FortiManager → Device Manager → 'Device Name' column.${R}"
-        continue
-    fi
-    break
-done
+_choose "Which FortiGates should receive quarantines?" \
+    "Every FortiGate whose package contains the quarantine rules  (recommended)" \
+    "Only the FortiGates I list"
+if [[ "$_REPLY" == "2" ]]; then
+    while true; do
+        _ask "FortiGates (device or device/vdom, comma separated)" ""; FMG_TARGETS="$_REPLY"
+        [[ -z "$FMG_TARGETS" ]] && { _warn "Enter at least one FortiGate."; continue; }
+        break
+    done
+    _ok "Quarantines go to: ${FMG_TARGETS}"
+else
+    _ok "Quarantines go to every FortiGate whose package has the rules (check later: ot-quarantine --targets)."
+fi
 
 # 7 ── Quarantine group ────────────────────────────────────────────────────────
 _field "FortiManager — Quarantine Group Name  [8]" \
     "Name of the address group in FortiManager that holds quarantined devices." \
-    "The installer will create this group and the deny policies automatically in Step 8."
+    "The installer creates this group and the quarantine rules automatically in Step 8."
 while true; do
     _ask "Group name" "OT-Quarantine"; FMG_QUARANTINE_GROUP="$_REPLY"
     [[ -z "$FMG_QUARANTINE_GROUP" ]] && { _warn "Group name cannot be empty."; continue; }
@@ -777,26 +809,48 @@ _field "Protected Assets  (optional)" \
     "Comma separated, CIDR allowed: 10.0.0.5, 10.0.10.0/24. OT Security / FortiManager / FortiGate are always protected."
 _ask "Protected IPs" ""; PROTECTED_IPS="$_REPLY"
 
-# ── Watch mode ────────────────────────────────────────────────────────────────
-_field "Watch Mode  (optional)" \
-    "The tool watches Tenable OT Security for new findings and prepares quarantines." \
-    "By default every quarantine needs approval: ot-quarantine --pending / --approve <ID> / --reject <ID>"
-if _confirm "Enable watch mode?"; then
-    WATCH_ENABLED="true"
-    _choose "What should happen with a matching finding?" \
-        "Queue it for approval  (recommended)" \
-        "Quarantine automatically  (max 3/hour, never for High-criticality assets)" \
-        "Only notify"
-    case "$_REPLY" in 2) WATCH_MODE="auto" ;; 3) WATCH_MODE="notify" ;; *) WATCH_MODE="approve" ;; esac
-    _choose "Minimum severity:" "High  (recommended)" "Critical only" "Medium and above"
-    case "$_REPLY" in 2) WATCH_MIN_SEVERITY="Critical" ;; 3) WATCH_MIN_SEVERITY="Medium" ;; *) WATCH_MIN_SEVERITY="High" ;; esac
-    _field "Watch Mode — Notification Webhook  (optional)" \
-        "Slack / Mattermost / Teams incoming-webhook URL for approval requests. Empty = audit log / syslog only." \
-        "E-mail (SMTP_*) and more filters (WATCH_*) can be set later in config.env."
+# ── Automation ────────────────────────────────────────────────────────────────
+_field "Automation  (optional)" \
+    "Let the tool react to new policy violations in Tenable OT Security by itself." \
+    "Syslog: you decide per policy in Tenable OT by adding the tool's syslog server as an action."
+_choose "How should the tool learn about new policy violations?" \
+    "Syslog from Tenable OT — chosen per policy, instant  (recommended)" \
+    "Polling — check Tenable OT every minute, filtered by severity" \
+    "No automation — I quarantine manually"
+case "$_REPLY" in
+    1)
+        OT_SYSLOG_ENABLED="true"
+        echo "  The tool listens on two TCP ports. Step 8 creates a matching syslog server for each in Tenable OT:"
+        echo -e "    ${CYN}•${R} approval port        — violations wait for: ot-quarantine --approve <ID>"
+        echo -e "    ${CYN}•${R} auto-quarantine port — violations are quarantined automatically"
+        echo -e "      ${DIM}(max 3 per hour, never for assets with criticality High; protected IPs are never touched)${R}"
+        _ask "Approval port" "5514"; OT_SYSLOG_APPROVE_PORT="$_REPLY"
+        _ask "Auto-quarantine port (0 = off)" "5515"; OT_SYSLOG_AUTO_PORT="$_REPLY"
+        if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+            _warn "ufw is active — allow the ports from Tenable OT, e.g.: ufw allow from <OT-IP> to any port ${OT_SYSLOG_APPROVE_PORT} proto tcp"
+        fi
+        _ok "Syslog trigger enabled (ports ${OT_SYSLOG_APPROVE_PORT} / ${OT_SYSLOG_AUTO_PORT})."
+        ;;
+    2)
+        WATCH_ENABLED="true"
+        _choose "What should happen with a matching finding?" \
+            "Queue it for approval  (recommended)" \
+            "Quarantine automatically  (max 3/hour, never for High-criticality assets)" \
+            "Only notify"
+        case "$_REPLY" in 2) WATCH_MODE="auto" ;; 3) WATCH_MODE="notify" ;; *) WATCH_MODE="approve" ;; esac
+        _choose "Minimum severity:" "High  (recommended)" "Critical only" "Medium and above"
+        case "$_REPLY" in 2) WATCH_MIN_SEVERITY="Critical" ;; 3) WATCH_MIN_SEVERITY="Medium" ;; *) WATCH_MIN_SEVERITY="High" ;; esac
+        _ok "Polling enabled (${WATCH_MODE}, severity ≥ ${WATCH_MIN_SEVERITY})."
+        ;;
+    *)
+        _info "No automation — enable later with OT_SYSLOG_ENABLED=true or WATCH_ENABLED=true in config.env."
+        ;;
+esac
+if [[ "$OT_SYSLOG_ENABLED" == "true" || "$WATCH_ENABLED" == "true" ]]; then
+    _field "Notification Webhook  (optional)" \
+        "Slack / Mattermost / Teams incoming-webhook URL for approval requests and auto-quarantines." \
+        "Empty = audit log / syslog only. E-mail (SMTP_*) can be set later in config.env."
     _ask "Webhook URL" ""; WATCH_WEBHOOK_URL="$_REPLY"
-    _ok "Watch mode enabled (${WATCH_MODE}, severity ≥ ${WATCH_MIN_SEVERITY})."
-else
-    _info "Watch mode disabled — enable later with WATCH_ENABLED=true in config.env."
 fi
 
 # ── Syslog ────────────────────────────────────────────────────────────────────
@@ -841,9 +895,10 @@ chmod 640 "$CONFIG_FILE"
     echo
     for _k in OT_URL OT_API_KEY "" \
               FMG_URL FMG_API_KEY FMG_USERNAME FMG_PASSWORD FMG_ADOM FMG_QUARANTINE_GROUP \
-              FMG_AUTO_INSTALL FMG_PUSH_MODE FMG_WORKSPACE FMG_DEVICE_NAME "" \
+              FMG_AUTO_INSTALL FMG_PUSH_MODE FMG_WORKSPACE FMG_TARGETS "" \
               FGT_URL FGT_API_KEY FGT_USERNAME FGT_PASSWORD "" \
               PROTECTED_IPS "" \
+              OT_SYSLOG_ENABLED OT_SYSLOG_APPROVE_PORT OT_SYSLOG_AUTO_PORT "" \
               WATCH_ENABLED WATCH_MODE WATCH_MIN_SEVERITY WATCH_WEBHOOK_URL "" \
               TLS_VERIFY "" \
               SYSLOG_HOST SYSLOG_PORT SYSLOG_PROTO; do
@@ -874,7 +929,7 @@ ${COMPOSE_BUILD}
     volumes:
       - ./logs:/app/logs
     network_mode: host
-    # Runs the watcher when WATCH_ENABLED=true, otherwise idles for docker-exec use.
+    # Runs the syslog trigger / watcher when enabled, otherwise idles for docker-exec use.
     command: ["--service"]
 EOF
 
@@ -928,17 +983,19 @@ echo
 
 if [[ "$MODE_CHOICE" == "1" ]]; then
     # FortiManager mode
+    [ -t 0 ] && EXEC_IT="-it" || EXEC_IT="-i"
     _choose "Configure FortiManager now?" \
-        "Full setup — create quarantine group + deny policies (recommended)" \
-        "Group only — create address group, I'll add policies manually in FM" \
+        "Full setup — quarantine group + rules as a policy block in the packages you pick (recommended)" \
+        "Group only — create address group, I'll add the rules manually in FM" \
         "Skip — FortiManager is already configured"
     FM_CHOICE="$_REPLY"
 
     case "$FM_CHOICE" in
         1)
             _info "Running full FortiManager setup…"
-            docker exec ot-quarantine python3 quarantine.py --setup-fm \
+            docker exec $EXEC_IT ot-quarantine python3 quarantine.py --setup-fm \
                 || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm' manually."
+            docker exec ot-quarantine python3 quarantine.py --targets || true
             ;;
         2)
             _info "Creating address group only…"
@@ -949,6 +1006,12 @@ if [[ "$MODE_CHOICE" == "1" ]]; then
             _info "Skipping FortiManager setup."
             ;;
     esac
+    if [[ "$OT_SYSLOG_ENABLED" == "true" ]]; then
+        echo
+        _info "Creating the tool's syslog servers in Tenable OT…"
+        docker exec ot-quarantine python3 quarantine.py --setup-ot-syslog --test \
+            || _warn "Could not create them — run 'ot-quarantine --setup-ot-syslog --test' later."
+    fi
 else
     # FortiGate-direct mode
     _info "Creating address group on FortiGate…"
@@ -976,17 +1039,22 @@ echo -e "    ${BOLD}ot-quarantine --release${R}          browse quarantined devi
 echo -e "    ${BOLD}ot-quarantine --release <IP>${R}     release a specific IP"
 echo -e "    ${BOLD}ot-quarantine <FINDING_ID>${R}       quarantine by finding ID"
 echo -e "    ${BOLD}ot-quarantine --list-sites${R}       verify OT Security connection"
-if [[ "$WATCH_ENABLED" == "true" ]]; then
+if [[ "$MODE_CHOICE" == "1" ]]; then
+    echo -e "    ${BOLD}ot-quarantine --targets${R}          FortiGates that receive quarantines"
+fi
+if [[ "$WATCH_ENABLED" == "true" || "$OT_SYSLOG_ENABLED" == "true" ]]; then
     echo -e "    ${BOLD}ot-quarantine --pending${R}          quarantines waiting for approval"
     echo -e "    ${BOLD}ot-quarantine --approve <ID>${R}     approve one  (--reject <ID> to decline)"
-    echo -e "    ${BOLD}docker logs -f ot-quarantine${R}     watch the watcher"
+    echo -e "    ${BOLD}docker logs -f ot-quarantine${R}     follow the automation"
 fi
 echo
 echo "  Logs:    $INSTALL_DIR/logs/quarantine-audit.log"
 echo "  Config:  $CONFIG_FILE"
 echo
 if [[ "$MODE_CHOICE" == "1" ]]; then
-    _warn "Remember to place the quarantine policies at the TOP of your FortiManager policy package."
+    _warn "Install the selected policy packages once in FortiManager so the quarantine rules are active."
+    [[ "$OT_SYSLOG_ENABLED" == "true" ]] && \
+        _warn "In Tenable OT, add 'ot-fortiquarantine (approval)' or '(auto-quarantine)' as syslog action to each policy to automate."
 else
     _warn "Remember to place the quarantine deny policies at the TOP of the FortiGate policy list."
 fi

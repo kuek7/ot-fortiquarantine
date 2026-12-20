@@ -2,6 +2,7 @@
 from __future__ import annotations
 import logging
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Optional
 from .http_client import post_json, HTTPError
 from .netutil import make_ssl_context, subnet_host_ip, address_object_name, object_comment, OBJ_PREFIX
@@ -19,6 +20,27 @@ def _is_not_found(exc: Exception) -> bool:
     msg = str(exc)
     return ("Object does not exist" in msg or "No data available" in msg
             or "error -3:" in msg or "error -3\n" in msg)
+
+
+@dataclass(frozen=True)
+class Target:
+    """One installation target: a managed FortiGate VDOM and the policy package it gets."""
+    device: str
+    vdom: str = "root"
+    package: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.device if self.vdom in ("", "root") else f"{self.device}/{self.vdom}"
+
+
+def block_name(group_name: str) -> str:
+    """Name of the policy block holding the quarantine deny rules."""
+    return f"{group_name}-Rules"
+
+
+def rule_names(group_name: str) -> tuple:
+    return (f"{group_name}-Block", f"{group_name}-Inbound-Block")
 
 
 class FortiManagerClient:
@@ -92,6 +114,7 @@ class FortiManagerClient:
         url_path: str,
         data: Any = None,
         authenticated: bool = True,
+        extra: Optional[dict] = None,
     ) -> dict:
         self._req_id += 1
         payload: dict = {
@@ -102,6 +125,8 @@ class FortiManagerClient:
         }
         if data is not None:
             payload["params"][0]["data"] = data
+        if extra:
+            payload["params"][0].update(extra)
         if authenticated and self._session:
             payload["session"] = self._session
 
@@ -186,53 +211,97 @@ class FortiManagerClient:
         })
 
     def get_policy_packages(self) -> list[str]:
-        """Return names of all policy packages in the ADOM."""
+        """Return paths of all policy packages in the ADOM (folders resolved: 'Site/pkg')."""
         try:
-            pkgs = self._rpc("get", f"/pm/pkg/adom/{self.adom}")
-            if isinstance(pkgs, list):
-                return [p["name"] for p in pkgs if isinstance(p, dict) and p.get("name")]
+            return [p for p, _ in self._packages()]
         except FortiManagerError:
-            pass
-        return []
+            return []
 
-    def ensure_quarantine_policies(self, group_name: str, pkg_name: str = "") -> dict:
-        """Create the two deny policies for the quarantine group if they don't exist."""
-        if not pkg_name:
-            pkgs = self.get_policy_packages()
-            pkg_name = pkgs[0] if pkgs else "default"
+    # ── Quarantine rules as a policy block ────────────────────────────────────
 
-        base = f"/pm/config/adom/{self.adom}/pkg/{pkg_name}/firewall/policy"
-        created = {"outbound": False, "inbound": False, "pkg": pkg_name}
+    @staticmethod
+    def _deny_rule(name: str, src: list, dst: list) -> dict:
+        return {"name": name, "srcintf": ["any"], "dstintf": ["any"],
+                "srcaddr": src, "dstaddr": dst, "action": "deny", "schedule": ["always"],
+                "service": ["ALL"], "logtraffic": "all", "status": "enable",
+                "comments": "ot-fortiquarantine: block all traffic of quarantined hosts"}
 
-        outbound_name = f"{group_name}-Block"
-        inbound_name = f"{group_name}-Inbound-Block"
+    def ensure_quarantine_block(self, group_name: str) -> dict:
+        """Create the policy block '<group>-Rules' with both deny rules, if missing.
 
+        A policy block is defined once and inserted into any number of policy packages,
+        so every FortiGate gets the same quarantine rules (FortiManager 7.0+).
+        """
+        name = block_name(group_name)
+        out = {"block": name, "created": False, "rules_added": []}
+        blocks = self._rpc("get", f"/pm/pblock/adom/{self.adom}")
+        blocks = blocks if isinstance(blocks, list) else []
+        if not any(isinstance(b, dict) and b.get("name") == name for b in blocks):
+            self._rpc("add", f"/pm/pblock/adom/{self.adom}", {"name": name, "type": "pblock"})
+            out["created"] = True
+        base = f"/pm/config/adom/{self.adom}/pblock/{name}/firewall/policy"
         try:
             existing = self._rpc("get", base) or []
-            existing_names = {p.get("name", "") for p in (existing if isinstance(existing, list) else [])}
-        except FortiManagerError:
-            existing_names = set()
+        except FortiManagerError as exc:
+            if not _is_not_found(exc):
+                raise
+            existing = []
+        have = {p.get("name") for p in (existing if isinstance(existing, list) else []) if isinstance(p, dict)}
+        out_name, in_name = rule_names(group_name)
+        for rule, src, dst in ((out_name, [group_name], ["all"]), (in_name, ["all"], [group_name])):
+            if rule not in have:
+                self._rpc("add", base, self._deny_rule(rule, src, dst))
+                out["rules_added"].append(rule)
+        return out
 
-        if outbound_name not in existing_names:
-            self._rpc("add", base, {
-                "name": outbound_name,
-                "srcintf": ["any"], "dstintf": ["any"],
-                "srcaddr": [group_name], "dstaddr": ["all"],
-                "action": "deny", "schedule": ["always"],
-                "service": ["ALL"], "logtraffic": "all", "status": "enable",
-            })
+    def attach_block(self, pkg: str, group_name: str) -> str:
+        """Insert the quarantine policy block at the top of *pkg*.
+
+        Returns 'attached', 'present' (already in the package) or 'moved' (was present
+        but not first — moved to the top so the deny rules win).
+        """
+        name = block_name(group_name)
+        base = f"/pm/config/adom/{self.adom}/pkg/{pkg}/firewall/policy"
+        policies = self._pkg_policies(pkg)
+        mine = [p for p in policies if p.get("_policy_block") == name]
+        if mine:
+            if policies and policies[0] is mine[0]:
+                return "present"
+            self._move_to_top(base, mine[0].get("policyid"), policies[0].get("policyid"))
+            return "moved"
+        blocks = self._rpc("get", f"/pm/pblock/adom/{self.adom}")
+        oid = next((b.get("oid") for b in (blocks if isinstance(blocks, list) else [])
+                    if isinstance(b, dict) and b.get("name") == name), None)
+        if oid is None:
+            raise FortiManagerError(f"Policy block {name!r} not found — create it first.")
+        res = self._rpc("add", base, {"_policy_block": oid})
+        new_id = res.get("policyid") if isinstance(res, dict) else None
+        if policies and new_id is not None:
+            self._move_to_top(base, new_id, policies[0].get("policyid"))
+        return "attached"
+
+    def _move_to_top(self, base: str, policyid, first_id) -> None:
+        if policyid is None or first_id is None or policyid == first_id:
+            return
+        self._rpc("move", f"{base}/{policyid}", extra={"option": "before", "target": str(first_id)})
+
+    def legacy_rules_in(self, pkg: str, group_name: str) -> list[str]:
+        """Names of quarantine deny rules created directly in *pkg* by older versions."""
+        names = set(rule_names(group_name))
+        return [p.get("name") for p in self._pkg_policies(pkg) if p.get("name") in names]
+
+    def ensure_quarantine_policies(self, group_name: str, pkg_name: str) -> dict:
+        """Older layout: both deny policies directly in one package (kept for --fm-setup=package)."""
+        base = f"/pm/config/adom/{self.adom}/pkg/{pkg_name}/firewall/policy"
+        created = {"outbound": False, "inbound": False, "pkg": pkg_name}
+        existing_names = {p.get("name", "") for p in self._pkg_policies(pkg_name)}
+        out_name, in_name = rule_names(group_name)
+        if out_name not in existing_names:
+            self._rpc("add", base, self._deny_rule(out_name, [group_name], ["all"]))
             created["outbound"] = True
-
-        if inbound_name not in existing_names:
-            self._rpc("add", base, {
-                "name": inbound_name,
-                "srcintf": ["any"], "dstintf": ["any"],
-                "srcaddr": ["all"], "dstaddr": [group_name],
-                "action": "deny", "schedule": ["always"],
-                "service": ["ALL"], "logtraffic": "all", "status": "enable",
-            })
+        if in_name not in existing_names:
+            self._rpc("add", base, self._deny_rule(in_name, ["all"], [group_name]))
             created["inbound"] = True
-
         return created
 
     def ensure_address_object(self, ip: str, comment: str = "") -> str:
@@ -267,6 +336,7 @@ class FortiManagerClient:
         group_name: str,
         asset_name: str = "",
         finding_id: str = "",
+        targets: tuple = (),
     ) -> dict:
         """Add an IP to the quarantine address group via FortiManager.
 
@@ -299,18 +369,19 @@ class FortiManagerClient:
         self._rpc("update", path, {"member": new_members})
         log.info("Added %r (%s) to group %r in ADOM.", obj_name, ip, group_name)
 
-        # Write to FM per-device config database for immediate effect on next install
-        device = self._get_device_name(hint_ip=ip)
-        if device:
+        # Write to FM per-device config database of every target, so the next
+        # install/device push carries the change reliably.
+        for t in targets:
             try:
-                self.ensure_address_on_device(device, obj_name, ip)
+                self.ensure_address_on_device(t.device, obj_name, ip, vdom=t.vdom)
             except FortiManagerError as exc:
-                log.warning("FM device-db address write failed: %s", exc)
+                log.warning("FM device-db address write failed for %s: %s", t.label, exc)
             try:
-                self.update_addrgrp_on_device(device, group_name, new_members)
-                log.info("Wrote group %r to FM device-db for %r.", group_name, device)
+                self.update_addrgrp_on_device(t.device, group_name, new_members, vdom=t.vdom)
+                log.info("Wrote group %r to FM device-db for %s.", group_name, t.label)
             except FortiManagerError as exc:
-                log.warning("FM device-db group write failed (will rely on next install): %s", exc)
+                log.warning("FM device-db group write failed for %s (will rely on next install): %s",
+                            t.label, exc)
 
         return {"status": "added", "object": obj_name, "group": group_name}
 
@@ -330,51 +401,6 @@ class FortiManagerClient:
         except FortiManagerError:
             pass
         return []
-
-    def _get_device_name(self, hint_ip: str = "") -> str:
-        """Return the target device name from the ADOM.
-
-        Priority:
-        1. FMG_DEVICE_NAME env var if set
-        2. hint_ip exact match against device 'ip' field
-        3. FGT_URL env var hostname/IP match
-        4. First device in the ADOM (with warning if multiple)
-        """
-        import os, re
-        explicit = (os.environ.get("FMG_DEVICE_NAME") or "").strip()
-        if explicit:
-            return explicit
-        devices = self.list_devices()
-        if not devices:
-            return ""
-        candidates = set()
-        if hint_ip:
-            candidates.add(hint_ip)
-        fgt_url = (os.environ.get("FGT_URL") or "").strip()
-        if fgt_url:
-            m = re.search(r"[:/](\d+\.\d+\.\d+\.\d+)", fgt_url)
-            if m:
-                candidates.add(m.group(1))
-            else:
-                host = fgt_url.split("//")[-1].split("/")[0].split(":")[0]
-                candidates.add(host)
-        if candidates:
-            for dev in devices:
-                if isinstance(dev, dict):
-                    dev_ip = str(dev.get("ip", dev.get("management_ip", ""))).strip()
-                    for cand in candidates:
-                        if cand and cand == dev_ip:  # exact match
-                            return dev.get("name", "")
-        if isinstance(devices[0], dict):
-            name = devices[0].get("name", "")
-            if len(devices) > 1:
-                log.warning(
-                    "_get_device_name: no IP match for candidates %s among %d devices — "
-                    "falling back to first device %r. Set FMG_DEVICE_NAME to avoid this.",
-                    candidates, len(devices), name,
-                )
-            return name
-        return ""
 
     def ensure_address_on_device(self, device: str, obj_name: str, ip: str, vdom: str = "") -> None:
         """Write a /32 host address directly to the device's config in FortiManager."""
@@ -427,8 +453,6 @@ class FortiManagerClient:
         import time
         vdom = vdom or self.vdom
         if not device_name:
-            device_name = self._get_device_name()
-        if not device_name:
             log.warning("install_device_and_wait: no managed device found in ADOM %r", self.adom)
             return "no_device"
         log.info("Installing device config to %r…", device_name)
@@ -479,6 +503,7 @@ class FortiManagerClient:
         self,
         ip: str,
         group_name: str,
+        targets: tuple = (),
     ) -> dict:
         """Remove the /32 address object(s) for exactly *ip* from the quarantine group."""
         group = self.get_address_group(group_name)
@@ -504,23 +529,22 @@ class FortiManagerClient:
         self._rpc("update", path, {"member": adom_members})
         log.info("Removed %s from group %r in ADOM.", to_remove, group_name)
 
-        device = self._get_device_name(hint_ip=ip)
-        if device:
+        for t in targets:
             try:
                 dev_members = keep if keep else ["none"]
-                self.update_addrgrp_on_device(device, group_name, dev_members)
-                log.info("Wrote group %r release to FM device-db for %r.", group_name, device)
+                self.update_addrgrp_on_device(t.device, group_name, dev_members, vdom=t.vdom)
+                log.info("Wrote group %r release to FM device-db for %s.", group_name, t.label)
             except FortiManagerError as exc:
-                log.warning("FM device-db group write failed on release: %s", exc)
+                log.warning("FM device-db group write failed on release for %s: %s", t.label, exc)
             # Delete the address objects from device-db so the diff install generates
             # "delete firewall address <obj>" commands. Without this, member=["none"] is
             # treated as a no-op by FortiManager's diff engine and nothing gets pushed.
             for obj_name in to_remove:
                 try:
-                    self._rpc("delete", self._dev_path(device, self.vdom, f"firewall/address/{obj_name}"))
-                    log.info("Deleted device-db address %r for %r.", obj_name, device)
+                    self._rpc("delete", self._dev_path(t.device, t.vdom, f"firewall/address/{obj_name}"))
+                    log.info("Deleted device-db address %r for %s.", obj_name, t.label)
                 except FortiManagerError as exc:
-                    log.warning("Could not delete device-db address %r: %s", obj_name, exc)
+                    log.warning("Could not delete device-db address %r on %s: %s", obj_name, t.label, exc)
 
         # Clean up our own ADOM address objects so released hosts leave no leftovers.
         for obj_name in to_remove:
@@ -647,12 +671,13 @@ class FortiManagerClient:
 
     # ── Empty-package guard ───────────────────────────────────────────────────
 
-    def device_package(self, device: str) -> Optional[str]:
-        """Path of the policy package assigned to *device* (e.g. 'default' or 'Site/pkg'), or None.
+    def _packages(self) -> list[tuple]:
+        """[(package path, [(device, vdom), …]), …] — folders resolved to 'Folder/pkg'.
 
         Raises FortiManagerError when the package list cannot be read.
         """
         pkgs = self._rpc("get", f"/pm/pkg/adom/{self.adom}")
+        out: list[tuple] = []
 
         def walk(items, prefix=""):
             for p in items if isinstance(items, list) else []:
@@ -660,42 +685,102 @@ class FortiManagerClient:
                     continue
                 path = f"{prefix}{p['name']}"
                 if str(p.get("type", "pkg")).lower() == "folder":
-                    found = walk(p.get("subobj"), path + "/")
-                    if found:
-                        return found
+                    walk(p.get("subobj"), path + "/")
                     continue
-                for m in p.get("scope member") or []:
-                    if isinstance(m, dict) and m.get("name") == device:
-                        return path
-            return None
+                scope = [(m.get("name"), m.get("vdom") or "root")
+                         for m in (p.get("scope member") or []) if isinstance(m, dict) and m.get("name")]
+                out.append((path, scope))
 
-        return walk(pkgs)
+        walk(pkgs)
+        return out
 
-    def empty_package_reason(self, device: str, group_name: str) -> Optional[str]:
+    def device_package(self, device: str, vdom: str = "") -> Optional[str]:
+        """Path of the policy package assigned to *device* (and *vdom*, if given), or None."""
+        for path, scope in self._packages():
+            if any(d == device and (not vdom or v == vdom) for d, v in scope):
+                return path
+        return None
+
+    def _pkg_policies(self, pkg: str) -> list[dict]:
+        try:
+            pols = self._rpc("get", f"/pm/config/adom/{self.adom}/pkg/{pkg}/firewall/policy")
+        except FortiManagerError as exc:
+            if _is_not_found(exc):
+                return []
+            raise
+        if isinstance(pols, dict):
+            pols = [pols]
+        return [p for p in (pols or []) if isinstance(p, dict)]
+
+    @staticmethod
+    def _uses_group(policy: dict, group_name: str) -> bool:
+        return (policy.get("action") == "deny"
+                and (group_name in (policy.get("srcaddr") or []) or group_name in (policy.get("dstaddr") or [])))
+
+    def blocks_using_group(self, group_name: str) -> set:
+        """Names of policy blocks that contain a deny rule for *group_name*."""
+        try:
+            blocks = self._rpc("get", f"/pm/pblock/adom/{self.adom}")
+        except FortiManagerError:
+            return set()                                    # FortiManager < 7.0: no policy blocks
+        found = set()
+        for b in blocks if isinstance(blocks, list) else []:
+            name = b.get("name") if isinstance(b, dict) else None
+            if not name:
+                continue
+            try:
+                pols = self._rpc("get", f"/pm/config/adom/{self.adom}/pblock/{name}/firewall/policy")
+            except FortiManagerError:
+                continue
+            pols = [pols] if isinstance(pols, dict) else (pols or [])
+            if any(isinstance(p, dict) and self._uses_group(p, group_name) for p in pols):
+                found.add(name)
+        return found
+
+    def quarantine_targets(self, group_name: str) -> list[Target]:
+        """Every FortiGate VDOM whose policy package blocks *group_name*.
+
+        A package counts when it holds a deny rule for the group directly, or includes a
+        policy block that does. The packages decide which firewalls get the quarantine —
+        no device has to be configured in the tool.
+        """
+        blocks = self.blocks_using_group(group_name)
+        targets: list[Target] = []
+        for path, scope in self._packages():
+            if not scope:
+                continue                                    # not assigned to any FortiGate
+            pols = self._pkg_policies(path)
+            if any(self._uses_group(p, group_name) or p.get("_policy_block") in blocks for p in pols):
+                targets.extend(Target(d, v, path) for d, v in scope)
+        return targets
+
+    def all_targets(self) -> list[Target]:
+        """Every installation target in the ADOM, whatever its package contains."""
+        return [Target(d, v, path) for path, scope in self._packages() for d, v in scope]
+
+    def empty_package_reason(self, device: str, group_name: str, vdom: str = "",
+                             package: str = "") -> Optional[str]:
         """Why installing to *device* could wipe its firewall rules, or None if the package looks sane.
 
         After a FortiManager reset the device's policy package can be empty (or hold only the
         quarantine deny rules recreated by --setup-fm). An install would then delete every
         rule on the FortiGate. Returns 'unknown: …' when FortiManager does not tell us.
         """
-        try:
-            pkg = self.device_package(device)
-        except FortiManagerError as exc:
-            return f"unknown: could not read policy packages ({exc})"
+        pkg = package
+        if not pkg:
+            try:
+                pkg = self.device_package(device, vdom)
+            except FortiManagerError as exc:
+                return f"unknown: could not read policy packages ({exc})"
         if not pkg:
             return None     # no package assigned: an install does not touch the firewall policies
         try:
-            policies = self._rpc("get", f"/pm/config/adom/{self.adom}/pkg/{pkg}/firewall/policy",
-                                 {"fields": ["name", "policyid"]})
+            policies = self._pkg_policies(pkg)
         except FortiManagerError as exc:
-            if _is_not_found(exc):
-                policies = []
-            else:
-                return f"unknown: could not read policies of package {pkg!r} ({exc})"
-        if isinstance(policies, dict):
-            policies = [policies]
-        ours = {f"{group_name}-Block", f"{group_name}-Inbound-Block"}
-        others = [p for p in (policies or []) if isinstance(p, dict) and p.get("name") not in ours]
+            return f"unknown: could not read policies of package {pkg!r} ({exc})"
+        ours = set(rule_names(group_name))
+        others = [p for p in policies
+                  if p.get("name") not in ours and p.get("_policy_block") != block_name(group_name)]
         if others:
             return None
         what = "no firewall policies" if not policies else "only the quarantine deny policies"

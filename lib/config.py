@@ -66,6 +66,22 @@ def group_name() -> str:
     return get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
 
 
+def target_spec() -> list[tuple]:
+    """Explicit FortiManager install targets as [(device, vdom), …], or [] for auto-discovery.
+
+    FMG_TARGETS=fgt-hall1,fgt-hall2/ot   (device or device/vdom, comma separated)
+    FMG_DEVICE_NAME=fgt-hall1            (older single-device setting, VDOM from FGT_VDOM)
+    """
+    out = []
+    for item in csv("FMG_TARGETS"):
+        dev, _, vdom = item.partition("/")
+        if dev.strip():
+            out.append((dev.strip(), vdom.strip() or "root"))
+    if not out and get("FMG_DEVICE_NAME"):
+        out.append((get("FMG_DEVICE_NAME"), get("FGT_VDOM", "root") or "root"))
+    return out
+
+
 def management_urls() -> list[str]:
     return [get("OT_URL"), get("FMG_URL"), get("FGT_URL")]
 

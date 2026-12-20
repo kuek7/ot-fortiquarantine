@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from lib import actions, config
-from lib.fortimanager import FortiManagerClient, FortiManagerError
+from lib.fortimanager import FortiManagerClient, FortiManagerError, Target
 
 BASE_ENV = {"FMG_URL": "https://fmg.test", "FMG_API_KEY": "k", "FMG_QUARANTINE_GROUP": "OT-Q",
             "FMG_INSTALL_TIMEOUT": "5"}
@@ -20,7 +20,7 @@ class RpcFMG(FortiManagerClient):
         self.mode = workspace_mode
         self.fail_on = fail_on or set()
 
-    def _rpc(self, method, url_path, data=None, authenticated=True):
+    def _rpc(self, method, url_path, data=None, authenticated=True, extra=None):
         self.calls.append((method, url_path))
         if url_path in self.fail_on:
             raise FortiManagerError(f"FortiManager error -10: failed\nURL: {url_path}")
@@ -90,7 +90,7 @@ class EmptyPackage(unittest.TestCase):
     def _fmg(self, pkgs, policies=None, policy_error=None):
         fmg = RpcFMG()
 
-        def rpc(method, url_path, data=None, authenticated=True):
+        def rpc(method, url_path, data=None, authenticated=True, extra=None):
             if url_path == "/pm/pkg/adom/root":
                 return pkgs
             if url_path.endswith("/firewall/policy"):
@@ -137,19 +137,140 @@ class EmptyPackage(unittest.TestCase):
         fmg = self._fmg(self.PKGS, policy_error="FortiManager error -11: No permission")
         self.assertTrue(fmg.empty_package_reason("lab-fw", "OT-Q").startswith("unknown"))
 
+    def test_only_the_quarantine_block_blocks(self):
+        pols = [{"policyid": 3, "_policy_block": "OT-Q-Rules"}]
+        self.assertIn("only the quarantine", self._fmg(self.PKGS, pols).empty_package_reason("lab-fw", "OT-Q"))
+
+    def test_vdom_is_respected(self):
+        pkgs = [{"name": "p-ot", "type": "pkg", "scope member": [{"name": "fw", "vdom": "ot"}]},
+                {"name": "p-root", "type": "pkg", "scope member": [{"name": "fw", "vdom": "root"}]}]
+        fmg = self._fmg(pkgs, [])
+        self.assertEqual(fmg.device_package("fw", "root"), "p-root")
+        self.assertEqual(fmg.device_package("fw", "ot"), "p-ot")
+
+
+class TargetDiscovery(unittest.TestCase):
+    """quarantine_targets: the packages decide which firewalls get the quarantine."""
+
+    def _fmg(self, pkgs, pkg_policies, blocks=None):
+        fmg = RpcFMG()
+        blocks = blocks or {}
+
+        def rpc(method, url_path, data=None, authenticated=True, extra=None):
+            if url_path == "/pm/pkg/adom/root":
+                return pkgs
+            if url_path == "/pm/pblock/adom/root":
+                return [{"name": n, "oid": i} for i, n in enumerate(blocks, 1)]
+            if "/pblock/" in url_path:
+                return blocks[url_path.split("/pblock/")[1].split("/")[0]]
+            if "/pkg/" in url_path:
+                return pkg_policies.get(url_path.split("/pkg/")[1].rsplit("/firewall", 1)[0], [])
+            return {}
+        fmg._rpc = rpc
+        return fmg
+
+    DENY_OUT = {"name": "OT-Q-Block", "action": "deny", "srcaddr": ["OT-Q"], "dstaddr": ["all"]}
+
+    def test_direct_rules_and_policy_block_are_both_found(self):
+        pkgs = [{"name": "hall1", "type": "pkg", "scope member": [{"name": "FGT-1", "vdom": "root"}]},
+                {"name": "Sites", "type": "folder", "subobj": [
+                    {"name": "hall2", "type": "pkg", "scope member": [{"name": "FGT-2", "vdom": "ot"},
+                                                                      {"name": "FGT-3", "vdom": "root"}]}]},
+                {"name": "office", "type": "pkg", "scope member": [{"name": "FGT-IT", "vdom": "root"}]},
+                {"name": "unused", "type": "pkg"}]
+        pols = {"hall1": [self.DENY_OUT, {"name": "LAN", "action": "accept", "srcaddr": ["all"]}],
+                "Sites/hall2": [{"policyid": 9, "_policy_block": "OT-Q-Rules"}],
+                "office": [{"name": "LAN", "action": "accept", "srcaddr": ["all"]}],
+                "unused": [self.DENY_OUT]}
+        fmg = self._fmg(pkgs, pols, blocks={"OT-Q-Rules": [self.DENY_OUT]})
+        got = [(t.device, t.vdom, t.package) for t in fmg.quarantine_targets("OT-Q")]
+        self.assertEqual(got, [("FGT-1", "root", "hall1"), ("FGT-2", "ot", "Sites/hall2"),
+                               ("FGT-3", "root", "Sites/hall2")])
+
+    def test_accept_rule_with_group_does_not_count(self):
+        pkgs = [{"name": "p", "type": "pkg", "scope member": [{"name": "FGT-1"}]}]
+        pols = {"p": [{"name": "x", "action": "accept", "srcaddr": ["OT-Q"]}]}
+        self.assertEqual(self._fmg(pkgs, pols).quarantine_targets("OT-Q"), [])
+
+    def test_target_label(self):
+        self.assertEqual(Target("fw", "root").label, "fw")
+        self.assertEqual(Target("fw", "ot").label, "fw/ot")
+
+
+class PolicyBlockSetup(unittest.TestCase):
+    def _fmg(self, blocks=None, block_rules=None, pkg_rules=None):
+        fmg = RpcFMG()
+        state = {"blocks": list(blocks or []), "block_rules": list(block_rules or []),
+                 "pkg": list(pkg_rules or []), "calls": []}
+        fmg.state = state
+
+        def rpc(method, url_path, data=None, authenticated=True, extra=None):
+            state["calls"].append((method, url_path, data, extra))
+            if url_path == "/pm/pblock/adom/root":
+                if method == "add":
+                    state["blocks"].append({"name": data["name"], "oid": 77}); return {}
+                return state["blocks"]
+            if "/pblock/" in url_path:
+                if method == "add":
+                    state["block_rules"].append(data); return {}
+                return state["block_rules"]
+            if url_path.endswith("/pkg/lab/firewall/policy"):
+                if method == "add":
+                    state["pkg"].append({"policyid": 50, **data}); return {"policyid": 50}
+                return state["pkg"]
+            return {}
+        fmg._rpc = rpc
+        return fmg
+
+    def test_block_created_with_both_rules(self):
+        fmg = self._fmg()
+        res = fmg.ensure_quarantine_block("OT-Q")
+        self.assertTrue(res["created"])
+        self.assertEqual(res["rules_added"], ["OT-Q-Block", "OT-Q-Inbound-Block"])
+        out_rule, in_rule = fmg.state["block_rules"]
+        self.assertEqual((out_rule["srcaddr"], out_rule["action"], out_rule["logtraffic"]), (["OT-Q"], "deny", "all"))
+        self.assertEqual(in_rule["dstaddr"], ["OT-Q"])
+        res2 = fmg.ensure_quarantine_block("OT-Q")                  # idempotent
+        self.assertEqual((res2["created"], res2["rules_added"]), (False, []))
+
+    def test_attach_inserts_block_and_moves_it_to_the_top(self):
+        fmg = self._fmg(blocks=[{"name": "OT-Q-Rules", "oid": 77}], pkg_rules=[{"policyid": 1, "name": "LAN"}])
+        self.assertEqual(fmg.attach_block("lab", "OT-Q"), "attached")
+        adds = [c for c in fmg.state["calls"] if c[0] == "add"]
+        self.assertEqual(adds[0][2], {"_policy_block": 77})
+        moves = [c for c in fmg.state["calls"] if c[0] == "move"]
+        self.assertEqual((moves[0][1].rsplit("/", 1)[-1], moves[0][3]), ("50", {"option": "before", "target": "1"}))
+
+    def test_attach_is_idempotent(self):
+        fmg = self._fmg(blocks=[{"name": "OT-Q-Rules", "oid": 77}],
+                        pkg_rules=[{"policyid": 5, "_policy_block": "OT-Q-Rules"}, {"policyid": 1, "name": "LAN"}])
+        self.assertEqual(fmg.attach_block("lab", "OT-Q"), "present")
+        self.assertFalse([c for c in fmg.state["calls"] if c[0] in ("add", "move")])
+
 
 class FakeFMG:
     """Stand-in for FortiManagerClient used by lib.actions."""
 
-    def __init__(self, pending=None, install_state="done", status="added", empty=None):
+    def __init__(self, pending=None, install_state="done", status="added", empty=None,
+                 devices=("FGT-LAB",), per=None):
         self.pending, self.install_state, self.status, self.empty = pending, install_state, status, empty
+        self.devices = list(devices)
+        self.per = per or {}                 # device -> {"pending"|"empty"|"install": value}
         self.events = []
+        self.change_targets = None
+        self.installed = []
+
+    def _val(self, device, key, default):
+        return self.per.get(device, {}).get(key, default)
 
     def __enter__(self): return self
     def __exit__(self, *a): pass
-    def _get_device_name(self, hint_ip=""): return "FGT-LAB"
-    def device_pending_reason(self, device): self.events.append("precheck"); return self.pending
-    def empty_package_reason(self, device, group): self.events.append("pkgcheck"); return self.empty
+    def quarantine_targets(self, group): return [Target(d, "root", f"pkg-{d}") for d in self.devices]
+    def device_package(self, device, vdom=""): return f"pkg-{device}"
+    def device_pending_reason(self, device):
+        self.events.append("precheck"); return self._val(device, "pending", self.pending)
+    def empty_package_reason(self, device, group, vdom="", package=""):
+        self.events.append("pkgcheck"); return self._val(device, "empty", self.empty)
 
     @contextlib.contextmanager
     def workspace(self, setting):
@@ -159,17 +280,17 @@ class FakeFMG:
         yield handle
         self.events.append("unlock")
 
-    def add_to_quarantine_group(self, ip, group, asset, finding):
-        self.events.append("change")
+    def add_to_quarantine_group(self, ip, group, asset, finding, targets=()):
+        self.events.append("change"); self.change_targets = targets
         return {"status": self.status, "object": f"OT-Q-{ip}"}
 
-    def remove_from_quarantine_group(self, ip, group):
-        self.events.append("change")
+    def remove_from_quarantine_group(self, ip, group, targets=()):
+        self.events.append("change"); self.change_targets = targets
         return {"status": "removed", "objects": [f"OT-Q-{ip}"]}
 
-    def install_device_and_wait(self, device_name="", timeout=0):
-        self.events.append("install")
-        return self.install_state
+    def install_device_and_wait(self, device_name="", vdom="", timeout=0):
+        self.events.append("install"); self.installed.append((device_name, vdom))
+        return self._val(device_name, "install", self.install_state)
 
 
 class Actions(unittest.TestCase):
@@ -272,6 +393,56 @@ class Actions(unittest.TestCase):
         with self.assertRaises(actions.ActionError):
             self.run_q(fmg, env={"PROTECTED_IPS": "10.0.0.0/24"})
         self.assertEqual(fmg.events, [])
+
+    # ── several firewalls ────────────────────────────────────────────────────
+
+    def test_all_targets_get_the_change_and_the_install(self):
+        fmg = FakeFMG(devices=("FGT-A", "FGT-B"))
+        out = self.run_q(fmg)
+        self.assertTrue(out.enforced)
+        self.assertEqual(out.push, "done")
+        self.assertEqual(fmg.installed, [("FGT-A", "root"), ("FGT-B", "root")])
+        self.assertEqual([t.device for t in fmg.change_targets], ["FGT-A", "FGT-B"])
+        self.assertEqual(out.device, "FGT-A, FGT-B")
+        self.assertIn("2 of 2 firewalls", out.detail)
+
+    def test_one_failing_target_means_not_enforced(self):
+        fmg = FakeFMG(devices=("FGT-A", "FGT-B"), per={"FGT-B": {"install": "error"}})
+        out = self.run_q(fmg)
+        self.assertFalse(out.enforced)
+        self.assertEqual(out.push, "error")
+        self.assertIn("1 of 2 firewalls", out.detail)
+        self.assertEqual([(r.target.device, r.push) for r in out.targets], [("FGT-A", "done"), ("FGT-B", "error")])
+
+    def test_guards_apply_per_target(self):
+        fmg = FakeFMG(devices=("FGT-A", "FGT-B", "FGT-C"),
+                      per={"FGT-B": {"pending": "FortiManager already holds other uninstalled changes"},
+                           "FGT-C": {"empty": "policy package 'x' contains no firewall policies"}})
+        out = self.run_q(fmg)
+        self.assertEqual(fmg.installed, [("FGT-A", "root")])          # only the clean one
+        self.assertEqual(out.push, "blocked")                          # worst state is reported
+        self.assertEqual([r.push for r in out.targets], ["done", "held", "blocked"])
+        out2 = self.run_q(FakeFMG(devices=("FGT-A", "FGT-B"),
+                                  per={"FGT-B": {"pending": "other changes"}}), push_anyway=True)
+        self.assertTrue(out2.enforced)
+
+    def test_no_target_found(self):
+        fmg = FakeFMG(devices=())
+        out = self.run_q(fmg)
+        self.assertEqual(out.push, "no_device")
+        self.assertFalse(out.enforced)
+        self.assertIn("--setup-fm", out.detail)
+
+    def test_explicit_targets_override_discovery(self):
+        fmg = FakeFMG(devices=("ignored",))
+        out = self.run_q(fmg, env={"FMG_TARGETS": "FGT-X, FGT-Y/ot"})
+        self.assertEqual(fmg.installed, [("FGT-X", "root"), ("FGT-Y", "ot")])
+        self.assertEqual(out.device, "FGT-X, FGT-Y/ot")
+
+    def test_legacy_device_name_still_works(self):
+        fmg = FakeFMG(devices=("ignored",))
+        self.run_q(fmg, env={"FMG_DEVICE_NAME": "FGT-OLD"})
+        self.assertEqual(fmg.installed, [("FGT-OLD", "root")])
 
     def test_release(self):
         fmg = FakeFMG()

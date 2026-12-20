@@ -18,6 +18,10 @@ WATCH_NEVER_AUTO_CRITICALITY (default: High) and is capped at WATCH_AUTO_MAX_PER
 (default 3) — beyond that, findings fall back to approval. This keeps a misconfigured
 rule or a noisy policy from isolating half a plant.
 
+A finding (policy violation) is evaluated once per activation: it stays active until
+someone resolves it, however many raw events it collects. If it resurfaces after being
+resolved, that is a new activation and it is evaluated again (activation_key).
+
 On first start the existing findings are recorded as a baseline and not acted on
 (set WATCH_INCLUDE_EXISTING=true to evaluate them too).
 State lives in WATCH_STATE_FILE (JSON) next to the audit log.
@@ -177,6 +181,12 @@ def _short_id(finding_id: str, taken) -> str:
     return base
 
 
+def activation_key(finding: dict) -> str:
+    """Identifies one activation of a policy finding. The finding ID survives resolve and
+    resurface; 'resolvedOn' changes with every resolve, so a resurfaced finding gets a new key."""
+    return f"{finding.get('id')}@{finding.get('resolvedOn') or 'never-resolved'}"
+
+
 def _matches(title: str, patterns: tuple) -> bool:
     t = (title or "").lower()
     return any(p in t for p in patterns)
@@ -229,15 +239,16 @@ class Watcher:
             self._expire(st, now)
             if not st["baseline_done"] and not self.s.include_existing:
                 for f in findings:
-                    st["seen"][f["id"]] = now
+                    st["seen"][activation_key(f)] = now
                 st["baseline_done"] = True
                 log.info("WATCH: baseline recorded (%d existing findings will not be acted on).", len(findings))
                 summary["baseline"] = len(findings)
                 return summary
             st["baseline_done"] = True
-            new = [f for f in findings if f.get("id") and f["id"] not in st["seen"]]
+            new = [f for f in findings if f.get("id") and activation_key(f) not in st["seen"]
+                   and f["id"] not in st["seen"]]          # bare ID: state written by older versions
             for f in new:
-                st["seen"][f["id"]] = now
+                st["seen"][activation_key(f)] = now
             self._prune(st, now)
         summary["new"] = len(new)
 
@@ -251,21 +262,29 @@ class Watcher:
                 log.error("WATCH: evaluating finding %s failed (attempt %d): %s", f.get("id"), n, exc)
                 if n < 3:                                 # transient error: try again next cycle
                     with self.store.transaction() as st:
-                        st["seen"].pop(f["id"], None)
+                        st["seen"].pop(activation_key(f), None)
                 outcome = "skipped"
             summary[outcome] = summary.get(outcome, 0) + 1
         return summary
 
-    def _evaluate(self, ot, f: dict) -> str:
+    def _evaluate(self, ot, f: dict, mode: str = "", source: str = "watch") -> str:
+        """Decide what to do with one active finding.
+
+        mode overrides WATCH_MODE (the syslog trigger passes the mode of the port the event
+        arrived on). Findings from the syslog trigger skip the WATCH_POLICIES / severity
+        filters: the administrator chose them by attaching the tool to the policy.
+        """
         fid, title, sev = f["id"], f.get("policyTitle") or "", f.get("severity")
-        if severity_rank(sev) < severity_rank(self.s.min_severity):
-            return "skipped"
-        if self.s.policies and not _matches(title, self.s.policies):
-            return "skipped"
+        mode = mode or self.s.mode
+        if source == "watch":
+            if severity_rank(sev) < severity_rank(self.s.min_severity):
+                return "skipped"
+            if self.s.policies and not _matches(title, self.s.policies):
+                return "skipped"
 
         finding = ot.get_finding(fid)
         target, why = pick_target(finding)
-        event = {"finding": fid, "policy": title, "severity": sev}
+        event = {"finding": fid, "policy": title, "severity": sev, "source": source}
         if not target:
             log.info("WATCH: finding=%s skipped: %s", fid, why)
             notify.send(f"Finding needs manual review: {title}",
@@ -280,14 +299,14 @@ class Watcher:
             self._history(event, "protected", reason)
             return "notified"
 
-        if self.s.mode == "notify":
+        if mode == "notify":
             notify.send(f"OT finding: {title}",
                         f"{target.asset} ({target.ip}), {target.role} — severity {sev}.\n"
                         f"Quarantine manually: ot-quarantine {fid}", event)
             self._history(event, "notified", "")
             return "notified"
 
-        want_auto = self.s.mode == "auto" or _matches(title, self.s.auto_policies)
+        want_auto = mode == "auto" or (source == "watch" and _matches(title, self.s.auto_policies))
         blocker = self._auto_blocker(target) if want_auto else ""
         if want_auto and not blocker:
             return self._auto_quarantine(fid, title, sev, target, event)
@@ -310,7 +329,7 @@ class Watcher:
 
     def _auto_quarantine(self, fid, title, sev, target: Target, event: dict) -> str:
         try:
-            out = actions.quarantine(target.ip, target.asset, fid, actor="watch:auto")
+            out = actions.quarantine(target.ip, target.asset, fid, actor=f"{event.get('source', 'watch')}:auto")
         except actions.ActionError as exc:
             notify.send(f"AUTO-QUARANTINE FAILED: {target.asset} ({target.ip})",
                         f"{title} (severity {sev}).\nError: {exc}\nFinding ID: {fid}", event)

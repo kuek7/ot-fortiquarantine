@@ -262,11 +262,39 @@ def cmd_list_sites(args) -> None:
     print()
 
 
+def _pick_packages(args, assigned: list) -> list:
+    """Packages the quarantine block goes into: --packages, else ask (default: all assigned)."""
+    names = [p for p, _ in assigned]
+    if args.packages:
+        wanted = names if args.packages.strip().lower() == "all" else [x.strip() for x in args.packages.split(",") if x.strip()]
+        unknown = [w for w in wanted if w not in names]
+        if unknown:
+            _error(f"Unknown or unassigned policy package(s): {', '.join(unknown)}. "
+                   f"Assigned packages: {', '.join(names) or 'none'}")
+            sys.exit(1)
+        return wanted
+    if not sys.stdin.isatty():
+        return names
+    ans = _ask(f"  Insert the quarantine rules into which packages? [all] or numbers (e.g. 1,3): ").strip().lower()
+    if ans in ("", "all", "a"):
+        return names
+    picked = []
+    for part in ans.replace(" ", "").split(","):
+        if part.isdigit() and 1 <= int(part) <= len(names):
+            picked.append(names[int(part) - 1])
+    if not picked:
+        _error("No valid package selected.")
+        sys.exit(1)
+    return picked
+
+
 def cmd_setup_fm(args) -> None:
-    """Create quarantine group + deny policies in FortiManager (FMG mode)."""
+    """Create the quarantine group and the policy block with both deny rules, and insert
+    the block at the top of the selected policy packages (FMG mode)."""
+    from lib.fortimanager import block_name
     group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
     print(f"\nConfiguring FortiManager for quarantine group {_c(group_name, _BOLD)}…\n")
-    with _build_fmg_client() as fmg, fmg.workspace(_get("FMG_WORKSPACE", "auto")):
+    with _build_fmg_client() as fmg, fmg.workspace(_get("FMG_WORKSPACE", "auto")) as ws:
         existing = fmg.get_address_group(group_name)
         if existing:
             print(f"  {_c('✓', _GRN)} Address group {group_name!r} already exists.")
@@ -274,34 +302,79 @@ def cmd_setup_fm(args) -> None:
             fmg.create_address_group(group_name)
             print(f"  {_c('✓', _GRN)} Address group {group_name!r} created.")
 
-        setup = getattr(args, "fm_setup", "policies")
-        if setup == "group":
-            print(f"\n  Skipping policy creation (--fm-setup=group).")
+        if getattr(args, "fm_setup", "policies") == "group":
+            print("\n  Skipping policy creation (--fm-setup=group).")
+            ws.commit()
             _ok("FortiManager group configured.")
             return
 
-        pkgs = fmg.get_policy_packages()
-        if not pkgs:
-            print(f"  {_c('!', _YLW)} No policy packages found in ADOM '{fmg.adom}'.")
-            print(f"       Create a policy package in FortiManager first.")
+        assigned = [(p, scope) for p, scope in fmg._packages() if scope]
+        if not assigned:
+            print(f"  {_c('!', _YLW)} No policy package in ADOM '{fmg.adom}' is assigned to a FortiGate.")
+            print("       Assign a package to your FortiGate(s) in FortiManager first (Installation Targets).")
+            ws.commit()
             return
-        pkg = pkgs[0]
-        print(f"  Using policy package: {_c(pkg, _BOLD)}")
-        result = fmg.ensure_quarantine_policies(group_name, pkg)
-        if result["outbound"]:
-            print(f"  {_c('✓', _GRN)} Created policy: {group_name}-Block  (deny outbound from quarantine)")
-        else:
-            print(f"  {_c('✓', _GRN)} Policy {group_name}-Block already exists.")
-        if result["inbound"]:
-            print(f"  {_c('✓', _GRN)} Created policy: {group_name}-Inbound-Block  (deny inbound to quarantine)")
-        else:
-            print(f"  {_c('✓', _GRN)} Policy {group_name}-Inbound-Block already exists.")
 
+        res = fmg.ensure_quarantine_block(group_name)
+        blk = block_name(group_name)
+        print(f"  {_c('✓', _GRN)} Policy block {blk!r} {'created' if res['created'] else 'already exists'}"
+              + (f" — added {', '.join(res['rules_added'])}" if res["rules_added"] else "") + ".")
+
+        print(f"\n  Policy packages assigned to FortiGates in ADOM '{fmg.adom}':")
+        for i, (pkg, scope) in enumerate(assigned, 1):
+            devs = ", ".join(d if v == "root" else f"{d}/{v}" for d, v in scope)
+            print(f"    {i}) {_c(pkg, _BOLD):<30}  →  {devs}")
+        chosen = _pick_packages(args, assigned)
+
+        print()
+        legacy = {}
+        for pkg in chosen:
+            state = fmg.attach_block(pkg, group_name)
+            text = {"attached": "inserted at the top", "present": "already at the top",
+                    "moved": "moved to the top"}[state]
+            print(f"  {_c('✓', _GRN)} {pkg}: quarantine rules {text}.")
+            old = fmg.legacy_rules_in(pkg, group_name)
+            if old:
+                legacy[pkg] = old
+        ws.commit()
+
+    if legacy:
+        print(f"\n  {_c('!', _YLW)} Older quarantine rules found directly in: "
+              + ", ".join(f"{k} ({', '.join(v)})" for k, v in legacy.items()))
+        print("       They are now redundant with the policy block — delete them in FortiManager when convenient.")
     print()
-    print(f"  {_c('⚠', _YLW)}  Next steps in FortiManager:")
-    print(f"     1. Move both {group_name}-Block policies to the TOP of the package")
-    print(f"     2. Install the policy package to your FortiGate")
+    print(f"  {_c('⚠', _YLW)}  Next step: install the selected packages to their FortiGates once in")
+    print("     FortiManager, so the deny rules are active. After that the tool installs by itself.")
+    print(f"     Check which firewalls get the quarantine with:  ot-quarantine --targets")
     _ok("FortiManager setup complete.")
+
+
+def cmd_targets(args) -> None:
+    """Show which FortiGates (and VDOMs) receive the quarantine, and their state."""
+    from lib import actions
+    group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
+    with _build_fmg_client() as fmg:
+        targets = actions.resolve_targets(fmg)
+        how = "from FMG_TARGETS / FMG_DEVICE_NAME" if config.target_spec() else \
+              f"found automatically: packages that contain the deny rules for {group_name!r}"
+        print(f"\nQuarantine targets ({how}):\n")
+        if not targets:
+            print(f"  {_c('!', _YLW)} None. No policy package assigned to a FortiGate blocks {group_name!r}.")
+            print("    Run:  ot-quarantine --setup-fm")
+            return
+        print(f"  {'FortiGate / VDOM':<34} {'Policy package':<28} State")
+        print(f"  {'─'*34} {'─'*28} {'─'*40}")
+        for t in targets:
+            pending = fmg.device_pending_reason(t.device)
+            empty = fmg.empty_package_reason(t.device, group_name, vdom=t.vdom, package=t.package)
+            if empty and not empty.startswith("unknown"):
+                state = _c("BLOCKED — package (nearly) empty", _RED)
+            elif pending and not pending.startswith("unknown"):
+                state = _c("other pending changes", _YLW)
+            else:
+                state = _c("ready", _GRN)
+            print(f"  {t.label:<34} {t.package or '—':<28} {state}")
+    print()
 
 
 def cmd_setup_fw(args) -> None:
@@ -346,6 +419,17 @@ def cmd_create_group(args) -> None:
     else:
         _error("No quarantine backend configured. Set FMG_URL or FGT_URL in .env.")
         sys.exit(1)
+
+
+def _sync_package(args, fmg) -> str:
+    """The policy package FortiGate policies are imported into — never just 'the first one'."""
+    if args.packages and "," not in args.packages and args.packages.lower() != "all":
+        return args.packages.strip()
+    spec = config.target_spec()
+    if spec:
+        return fmg.device_package(*spec[0]) or ""
+    assigned = [p for p, scope in fmg._packages() if scope]
+    return assigned[0] if len(assigned) == 1 else ""
 
 
 def cmd_sync_from_fgt(args) -> None:
@@ -427,12 +511,11 @@ def cmd_sync_from_fgt(args) -> None:
 
         # ── 3. Policies ───────────────────────────────────────────────────────
         print("  [3/3] Firewall policies…")
-        pkgs = fmg.get_policy_packages()
-        if not pkgs:
-            print("       ! No policy packages in FortiManager — skipping policies.")
-            print("         Create a package in FortiManager first, then re-run --sync-from-fgt.")
+        pkg = _sync_package(args, fmg)
+        if not pkg:
+            print("       ! Skipping policies: choose the FortiGate's policy package with --packages <name>")
+            print("         (it must be the package assigned to this FortiGate), then re-run --sync-from-fgt.")
         else:
-            pkg = pkgs[0]
             print(f"       Using package: {_c(pkg, _BOLD)}")
             base = f"/pm/config/adom/{fmg.adom}/pkg/{pkg}/firewall/policy"
             try:
@@ -474,7 +557,7 @@ def cmd_sync_from_fgt(args) -> None:
             print(f"       created={created}  already={already}  skipped={skipped}")
 
     _ok("Sync complete — FortiGate config is now in FortiManager.")
-    print(f"  {_c('⚠', _YLW)}  In FortiManager: move OT-Quarantine-Block policies to the TOP of package '{pkgs[0] if pkgs else 'default'}'.\n")
+    print(f"  {_c('⚠', _YLW)}  Next: ot-quarantine --setup-fm  (puts the quarantine rules on top of the package).\n")
 
 
 def cmd_events(args) -> None:
@@ -837,11 +920,7 @@ def _store() -> "watch.StateStore":
     return watch.StateStore(watch.state_path())
 
 
-def cmd_watch(args, service: bool = False) -> None:
-    """Run the watcher in the foreground (--watch) or as the container service (--service)."""
-    import threading
-    stop = threading.Event()
-    watch.install_signal_handlers(stop)
+def _service_logging() -> None:
     # A long-running service also logs to stderr so `docker logs ot-quarantine` shows activity.
     logging.disable(logging.NOTSET)
     root = logging.getLogger()
@@ -851,25 +930,97 @@ def cmd_watch(args, service: bool = False) -> None:
         sh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         root.addHandler(sh)
         root.setLevel(min(root.level or logging.INFO, logging.INFO))
-    if service and not _bool("WATCH_ENABLED"):
-        print("ot-quarantine ready (watch mode disabled — set WATCH_ENABLED=true to enable).", flush=True)
+
+
+def cmd_watch(args, service: bool = False, syslog_only: bool = False) -> None:
+    """Run the watcher (--watch), the syslog trigger (--syslog), or whatever is enabled as
+    the container service (--service: WATCH_ENABLED and/or OT_SYSLOG_ENABLED)."""
+    import threading
+    from lib import syslog_trigger
+    stop = threading.Event()
+    watch.install_signal_handlers(stop)
+    _service_logging()
+    use_watch = (not syslog_only) and (not service or _bool("WATCH_ENABLED"))
+    use_syslog = syslog_only or (service and _bool("OT_SYSLOG_ENABLED"))
+    if service and not (use_watch or use_syslog):
+        print("ot-quarantine ready (watch mode and syslog trigger disabled — set WATCH_ENABLED=true "
+              "or OT_SYSLOG_ENABLED=true to enable).", flush=True)
         stop.wait()             # idle until docker stop; operators use docker exec
         return
-    settings = watch.Settings.from_env()
     if not _get_mode():
         _error("No quarantine backend configured. Set FMG_URL or FGT_URL."); sys.exit(1)
-    print(f"Watching Tenable OT Security every {settings.interval}s "
-          f"(mode={settings.mode}, min severity={settings.min_severity}, state={watch.state_path()})",
-          flush=True)
+    settings = watch.Settings.from_env()
+    watcher = watch.Watcher(settings, _store())
+    threads = []
+    if use_syslog:
+        trig = syslog_trigger.SyslogTrigger(syslog_trigger.TriggerSettings.from_env(), watcher)
+        ports = ", ".join(f"{p} ({'approval' if m == 'approve' else 'auto-quarantine'})" for p, m in trig.s.ports)
+        print(f"Syslog trigger: listening on {ports}, accepting {', '.join(trig.s.allowed)}", flush=True)
 
-    def _show(summary: dict) -> None:
-        if args.once or args.verbose or summary.get("new") or summary.get("baseline") is not None:
-            print("  " + "  ".join(f"{k}={v}" for k, v in summary.items()), flush=True)
+        def _run_trigger():
+            try:
+                trig.serve(stop)
+            except Exception as exc:
+                _error(f"Syslog trigger stopped: {exc}")
+                stop.set()
+        t = threading.Thread(target=_run_trigger, name="syslog", daemon=True)
+        t.start()
+        threads.append(t)
+    if use_watch:
+        print(f"Watching Tenable OT Security every {settings.interval}s "
+              f"(mode={settings.mode}, min severity={settings.min_severity}, state={watch.state_path()})",
+              flush=True)
 
-    try:
-        watch.Watcher(settings, _store()).run(stop, once=args.once, on_cycle=_show)
-    except Exception as exc:
-        _error(str(exc)); sys.exit(1)
+        def _show(summary: dict) -> None:
+            if args.once or args.verbose or summary.get("new") or summary.get("baseline") is not None:
+                print("  " + "  ".join(f"{k}={v}" for k, v in summary.items()), flush=True)
+        try:
+            watcher.run(stop, once=args.once, on_cycle=_show)
+        except Exception as exc:
+            _error(str(exc)); stop.set(); sys.exit(1)
+        if args.once:
+            stop.set()
+    else:
+        stop.wait()
+    for t in threads:
+        t.join(timeout=5)
+
+
+def cmd_setup_ot_syslog(args) -> None:
+    """Create the tool's syslog servers in Tenable OT (approval + auto-quarantine ports).
+    The administrator then adds one of them as an action to each policy to automate."""
+    from lib import provision, syslog_trigger
+    ts = syslog_trigger.TriggerSettings.from_env()
+    if not ts.ports:
+        _error("No syslog port configured (OT_SYSLOG_APPROVE_PORT / OT_SYSLOG_AUTO_PORT)."); sys.exit(1)
+    ot = _build_ot_client()
+    address = _get("OT_SYSLOG_ADVERTISE") or provision.local_ip_towards(_get("OT_URL"))
+    tls = bool(ts.tls_cert)
+    print(f"\nCreating syslog servers in Tenable OT that point to this host ({_c(address, _BOLD)})…\n")
+    labels = {"approve": "approval", "auto": "auto-quarantine"}
+    for port, mode in ts.ports:
+        name = f"ot-fortiquarantine ({labels[mode]})"
+        try:
+            server, state = ot.ensure_syslog_server(name, address, port, tls=tls,
+                                                    ca_cert=_get("OT_SYSLOG_TLS_CA"))
+        except TenableOTError as exc:
+            _error(f"Could not create {name!r}: {exc}"); sys.exit(1)
+        print(f"  {_c('✓', _GRN)} {name:<38} TCP {address}:{port}{' TLS' if tls else ''}  ({state})")
+        if args.test:
+            try:
+                ot.test_syslog_server(server["id"])
+                print(f"      test message sent — check: docker logs ot-quarantine | grep SYSLOG")
+            except TenableOTError as exc:
+                print(f"      {_c('!', _YLW)} test failed: {exc}")
+    print(f"""
+  Next step, per policy in Tenable OT (Policies → edit → Actions → Syslog):
+    • 'ot-fortiquarantine (approval)'         → violations wait for: ot-quarantine --approve <ID>
+    • 'ot-fortiquarantine (auto-quarantine)'  → violations are quarantined automatically
+  Policies without one of these actions are not touched by the tool.
+""")
+    if not _bool("OT_SYSLOG_ENABLED"):
+        print(f"  {_c('!', _YLW)} OT_SYSLOG_ENABLED is not true — enable it in config.env and restart the container.")
+    _ok("Tenable OT syslog servers configured.")
 
 
 def cmd_pending(args) -> None:
@@ -994,11 +1145,14 @@ def main() -> None:
             "  ot-quarantine                    # browse recent events\n"
             "  ot-quarantine <FINDING_ID>       # quarantine by finding ID\n"
             "  ot-quarantine --release [IP]     # remove IP from quarantine\n"
-            "  ot-quarantine --setup-fm         # (FMG mode) create group + policies\n"
+            "  ot-quarantine --setup-fm         # (FMG mode) create group + quarantine rules\n"
+            "  ot-quarantine --targets          # (FMG mode) which firewalls get the quarantine\n"
             "  ot-quarantine --setup-fw         # (FGT mode) create address group\n"
             "  ot-quarantine --pending          # quarantines waiting for approval (watch mode)\n"
             "  ot-quarantine --approve <ID>     # approve one; --reject <ID> to decline\n"
             "  ot-quarantine --watch [--once]   # run the watcher in the foreground\n"
+            "  ot-quarantine --setup-ot-syslog  # create the tool's syslog servers in Tenable OT\n"
+            "  ot-quarantine --syslog           # run the syslog trigger in the foreground\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1018,16 +1172,26 @@ def main() -> None:
                         help="(FortiManager mode) Create quarantine group + deny policies")
     parser.add_argument("--fm-setup", choices=["group", "policies"], default="policies",
                         help="With --setup-fm: 'group' only, or 'policies' (default)")
+    parser.add_argument("--packages", metavar="LIST",
+                        help="With --setup-fm: policy packages for the quarantine rules ('all' or a,b,c)")
+    parser.add_argument("--targets", action="store_true",
+                        help="(FortiManager mode) Show which FortiGates/VDOMs get the quarantine")
     parser.add_argument("--setup-fw", action="store_true",
                         help="(FortiGate mode) Create quarantine address group on the firewall")
     parser.add_argument("--sync-from-fgt", action="store_true",
                         help="(FMG mode) Import FortiGate address objects, groups, and policies into FortiManager")
     parser.add_argument("--watch", action="store_true",
                         help="Poll OT Security and quarantine/queue findings per WATCH_* settings")
+    parser.add_argument("--syslog", action="store_true",
+                        help="Run the syslog trigger (Tenable OT pushes policy events) in the foreground")
+    parser.add_argument("--setup-ot-syslog", action="store_true",
+                        help="Create the tool's syslog servers in Tenable OT (approval / auto-quarantine)")
+    parser.add_argument("--test", action="store_true",
+                        help="With --setup-ot-syslog: let Tenable OT send a test message")
     parser.add_argument("--once", action="store_true",
                         help="With --watch: run a single polling cycle and exit")
     parser.add_argument("--service", action="store_true",
-                        help="Container entrypoint: run the watcher if WATCH_ENABLED=true, else idle")
+                        help="Container entrypoint: run the watcher / syslog trigger if enabled, else idle")
     parser.add_argument("--pending", action="store_true",
                         help="List quarantines waiting for approval")
     parser.add_argument("--all", action="store_true",
@@ -1056,6 +1220,10 @@ def main() -> None:
         cmd_provision(args)
     elif args.service:
         cmd_watch(args, service=True)
+    elif args.syslog:
+        cmd_watch(args, syslog_only=True)
+    elif args.setup_ot_syslog:
+        cmd_setup_ot_syslog(args)
     elif args.watch:
         cmd_watch(args)
     elif args.pending:
@@ -1068,6 +1236,8 @@ def main() -> None:
         cmd_list_sites(args)
     elif args.setup_fm:
         cmd_setup_fm(args)
+    elif args.targets:
+        cmd_targets(args)
     elif args.setup_fw:
         cmd_setup_fw(args)
     elif args.sync_from_fgt:
