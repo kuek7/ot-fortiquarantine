@@ -315,8 +315,8 @@ class TenableOTClient:
             data = self._gql(f"mutation({sig}) {{ newSyslogServer({call}) {{ {fields} }} }}", args)
             return data["newSyslogServer"], "created"
         if (current.get("address"), current.get("port"), str(current.get("protocol")).upper(),
-                bool(current.get("tlsEnabled"))) == (address, int(port), "TCP", bool(tls)):
-            return current, "unchanged"
+                bool(current.get("tlsEnabled"))) == (address, int(port), "TCP", bool(tls)) and not tls:
+            return current, "unchanged"             # with TLS always update: the certificate may be new
         data = self._gql(f"mutation($id: ID!, {sig}) {{ setSyslogServer(id: $id, {call}) {{ {fields} }} }}",
                          {"id": current["id"], **args})
         return data["setSyslogServer"], "updated"

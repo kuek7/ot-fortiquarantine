@@ -996,13 +996,25 @@ def cmd_setup_ot_syslog(args) -> None:
     ot = _build_ot_client()
     address = _get("OT_SYSLOG_ADVERTISE") or provision.local_ip_towards(_get("OT_URL"))
     tls = bool(ts.tls_cert)
+    ca_pem = ""
+    if tls:
+        # Tenable OT verifies the tool's certificate against this CA. For the self-signed
+        # certificate the installer creates, the certificate is its own CA.
+        ca_file = _get("OT_SYSLOG_TLS_CA") or ts.tls_cert
+        try:
+            ca_pem = Path(ca_file).read_text(encoding="ascii")
+        except OSError as exc:
+            _error(f"Cannot read the CA certificate {ca_file!r} for Tenable OT: {exc}"); sys.exit(1)
+        if "BEGIN CERTIFICATE" not in ca_pem:
+            _error(f"{ca_file!r} is not a PEM certificate."); sys.exit(1)
+    else:
+        print(f"  {_c('!', _YLW)} Syslog is not encrypted (OT_SYSLOG_TLS_CERT not set) — events cross the network in clear text.")
     print(f"\nCreating syslog servers in Tenable OT that point to this host ({_c(address, _BOLD)})…\n")
     labels = {"approve": "approval", "auto": "auto-quarantine"}
     for port, mode in ts.ports:
         name = f"ot-fortiquarantine ({labels[mode]})"
         try:
-            server, state = ot.ensure_syslog_server(name, address, port, tls=tls,
-                                                    ca_cert=_get("OT_SYSLOG_TLS_CA"))
+            server, state = ot.ensure_syslog_server(name, address, port, tls=tls, ca_cert=ca_pem)
         except TenableOTError as exc:
             _error(f"Could not create {name!r}: {exc}"); sys.exit(1)
         print(f"  {_c('✓', _GRN)} {name:<38} TCP {address}:{port}{' TLS' if tls else ''}  ({state})")

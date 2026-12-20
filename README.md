@@ -186,8 +186,15 @@ How a message is handled:
 4. Keep-alive messages are watched; a notification is sent when they stop for
    `OT_SYSLOG_KEEPALIVE_MINUTES`.
 
-TLS (TCP) is supported with `OT_SYSLOG_TLS_CERT` / `OT_SYSLOG_TLS_KEY`. Run it in the foreground
-for testing: `ot-quarantine --syslog`.
+**TLS (recommended, the installer's default):** the installer creates a self-signed certificate
+for the server in `certs/` (mounted read-only into the container) and `--setup-ot-syslog` stores
+it in Tenable OT as the CA of both syslog servers. Tenable OT then connects with TLS 1.2+/1.3 and
+**verifies the certificate** — with any other certificate it refuses to deliver, so nobody can pose
+as the tool to read or swallow events. With TLS the listeners accept TCP+TLS only (no UDP, no
+plain text). Own CA: set `OT_SYSLOG_TLS_CERT`, `OT_SYSLOG_TLS_KEY` and `OT_SYSLOG_TLS_CA`. Without
+TLS the events cross the network unencrypted.
+
+Run it in the foreground for testing: `ot-quarantine --syslog`.
 
 ## Automation: polling (watch mode)
 

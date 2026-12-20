@@ -10,6 +10,8 @@ services:
       - ./config.env
     volumes:
       - ./logs:/app/logs
+      # Syslog TLS certificate + key (OT_SYSLOG_TLS_CERT / _KEY point here), read-only
+      - ./certs:/app/certs:ro
     # Host networking so the container reaches FortiManager / FortiGate / OT Security
     # on the same LAN without extra routing config
     network_mode: host

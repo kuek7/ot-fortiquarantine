@@ -21,6 +21,11 @@ Every syslog message is a raw event. It is only a trigger, never trusted on its 
 
 Keep-alive messages (CEF signature 8888) show that Tenable OT is still connected; a
 warning is sent when they stop for OT_SYSLOG_KEEPALIVE_MINUTES.
+
+TLS (recommended): with OT_SYSLOG_TLS_CERT / OT_SYSLOG_TLS_KEY the listeners accept only
+TLS 1.2+ over TCP (UDP is switched off). Tenable OT verifies the tool's certificate against
+the CA certificate stored with its syslog server (--setup-ot-syslog uploads it), so nobody
+can pose as the tool and read or swallow the events.
 """
 from __future__ import annotations
 import ipaddress
@@ -179,6 +184,17 @@ def _resolve(host: str) -> str:
             return host
 
 
+def server_tls_context(settings: "TriggerSettings") -> ssl.SSLContext:
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.load_cert_chain(settings.tls_cert, settings.tls_key or None)
+    except (OSError, ssl.SSLError) as exc:
+        raise RuntimeError(f"Cannot load the syslog TLS certificate {settings.tls_cert!r} / key "
+                           f"{settings.tls_key!r}: {exc}") from exc
+    return ctx
+
+
 def sender_allowed(ip: str, allowed: tuple) -> bool:
     if not allowed:
         return False
@@ -211,6 +227,7 @@ class SyslogTrigger:
         self._keepalive_alerted = False
         self._recent: dict = {}             # log_id -> time, drops duplicate deliveries
         self._rejected_log: dict = {}       # sender -> last warning time
+        self._tls_fail_log: dict = {}       # sender -> last TLS-failure warning time
         self._conn_slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
         self.started = now()
 
@@ -383,7 +400,13 @@ class SyslogTrigger:
                     self.submit(m, sender, mode)
             for m in framer.flush():
                 self.submit(m, sender, mode)
-        except (OSError, ssl.SSLError) as exc:
+        except ssl.SSLError as exc:
+            # Tenable OT retries every second when it rejects our certificate — log once per 5 min.
+            if self.now() - self._tls_fail_log.get(sender, 0) > 300:
+                self._tls_fail_log[sender] = self.now()
+                log.warning("SYSLOG: TLS handshake with %s failed: %s — does Tenable OT have this host's "
+                            "certificate as CA? Run: ot-quarantine --setup-ot-syslog", sender, exc)
+        except OSError as exc:
             log.warning("SYSLOG: connection from %s ended with an error: %s", sender, exc)
         finally:
             try:
@@ -398,10 +421,7 @@ class SyslogTrigger:
             raise RuntimeError("No syslog port configured (OT_SYSLOG_APPROVE_PORT / OT_SYSLOG_AUTO_PORT).")
         if not self.s.allowed:
             raise RuntimeError("OT_SYSLOG_ALLOWED is empty and OT_URL has no host — refusing to accept syslog.")
-        tls = None
-        if self.s.tls_cert:
-            tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-            tls.load_cert_chain(self.s.tls_cert, self.s.tls_key or None)
+        tls = server_tls_context(self.s) if self.s.tls_cert else None
         sockets, threads = [], [threading.Thread(target=self._worker, args=(stop,), daemon=True)]
         for port, mode in self.s.ports:
             tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -415,8 +435,9 @@ class SyslogTrigger:
                 udp.bind((self.s.bind, port))
                 sockets.append(udp)
                 threads.append(threading.Thread(target=self._udp, args=(udp, mode, stop), daemon=True))
-            log.info("SYSLOG: listening on %s:%d (%s%s) — %s", self.s.bind, port,
-                     "TCP+TLS" if tls else "TCP+UDP", "", "approval" if mode == "approve" else "auto-quarantine")
+            log.info("SYSLOG: listening on %s:%d (%s) — %s", self.s.bind, port,
+                     "TCP+TLS" if tls else "TCP+UDP, unencrypted",
+                     "approval" if mode == "approve" else "auto-quarantine")
         log.info("SYSLOG: accepting messages from %s", ", ".join(self.s.allowed))
         for t in threads:
             t.start()

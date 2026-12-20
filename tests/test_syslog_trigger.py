@@ -3,7 +3,10 @@
 The messages below were captured from a real Tenable OT Security 4.8 appliance.
 """
 import os
+import shutil
 import socket
+import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -238,6 +241,84 @@ class Network(unittest.TestCase):
         c.close(); u.close()
         self.assertEqual(watcher.decisions, [(FID, "auto", "syslog")])
         self.assertIsNotNone(trig.last_keepalive)
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+class Tls(unittest.TestCase):
+    """TLS listener with a certificate generated at test time (no key material in the repo)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+        self.cert, self.key = str(d / "syslog.crt"), str(d / "syslog.key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", self.key,
+                        "-out", self.cert, "-days", "1", "-subj", "/CN=ot-fortiquarantine",
+                        "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-addext", "basicConstraints=critical,CA:TRUE"],
+                       check=True, capture_output=True, env={**os.environ, "MSYS_NO_PATHCONV": "1"})
+        self.store = StateStore(d / "s.json")
+        self.watcher = FakeWatcher(self.store)
+        self.port = _free_port()
+        ot = FakeOT({122943: _event(122943)}, {FID: _finding()})
+        self.trig = st.SyslogTrigger(
+            st.TriggerSettings(bind="127.0.0.1", ports=((self.port, "auto"),), allowed=("127.0.0.1",),
+                               tls_cert=self.cert, tls_key=self.key, keepalive_minutes=0),
+            self.watcher, ot_factory=lambda: ot, sleep=lambda s: None)
+        self.stop = threading.Event()
+        threading.Thread(target=self.trig.serve, args=(self.stop,), daemon=True).start()
+        self.addCleanup(self.stop.set)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+
+    def test_trusted_client_is_processed(self):
+        ctx = ssl.create_default_context(cafile=self.cert)          # like Tenable OT with caCert
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw, \
+                ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+            self.assertIn(tls.version(), ("TLSv1.2", "TLSv1.3"))
+            tls.sendall((INTRUSION.format(id=122943) + " ").encode())
+            deadline = time.time() + 6
+            while time.time() < deadline and not self.watcher.decisions:
+                time.sleep(0.1)
+        self.assertEqual(self.watcher.decisions, [(FID, "auto", "syslog")])
+
+    def test_client_with_other_ca_cannot_connect(self):
+        ctx = ssl.create_default_context()                          # does not trust our certificate
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+            with self.assertRaises(ssl.SSLError):
+                ctx.wrap_socket(raw, server_hostname="127.0.0.1")
+        self.assertEqual(self.watcher.decisions, [])
+
+    def test_plaintext_is_not_accepted(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+            raw.sendall((INTRUSION.format(id=122943) + "\n").encode())
+            time.sleep(1.5)
+        self.assertEqual(self.watcher.decisions, [])
+
+    def test_udp_is_off_with_tls(self):
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.sendto(KEEPALIVE.encode(), ("127.0.0.1", self.port))
+        u.close()
+        time.sleep(1)
+        self.assertIsNone(self.trig.last_keepalive)
+
+    def test_bad_certificate_path_is_explained(self):
+        with self.assertRaises(RuntimeError) as cm:
+            st.server_tls_context(st.TriggerSettings(tls_cert="/nonexistent.crt", tls_key="/x.key"))
+        self.assertIn("Cannot load the syslog TLS certificate", str(cm.exception))
 
 
 if __name__ == "__main__":

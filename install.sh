@@ -415,6 +415,7 @@ FMG_QUARANTINE_GROUP="OT-Quarantine"; FMG_AUTO_INSTALL="false"; FMG_PUSH_MODE="f
 FMG_WORKSPACE="auto"; PROV_MANUAL=""; FMG_TARGETS=""
 WATCH_ENABLED="false"; WATCH_MODE="approve"; WATCH_MIN_SEVERITY="High"; WATCH_WEBHOOK_URL=""
 OT_SYSLOG_ENABLED="false"; OT_SYSLOG_APPROVE_PORT="5514"; OT_SYSLOG_AUTO_PORT="5515"
+OT_SYSLOG_TLS="false"; OT_SYSLOG_TLS_CERT=""; OT_SYSLOG_TLS_KEY=""
 FGT_URL=""; FGT_USERNAME=""; FGT_PASSWORD=""; FGT_API_KEY=""
 PROTECTED_IPS=""
 
@@ -826,6 +827,17 @@ case "$_REPLY" in
         echo -e "      ${DIM}(max 3 per hour, never for assets with criticality High; protected IPs are never touched)${R}"
         _ask "Approval port" "5514"; OT_SYSLOG_APPROVE_PORT="$_REPLY"
         _ask "Auto-quarantine port (0 = off)" "5515"; OT_SYSLOG_AUTO_PORT="$_REPLY"
+        echo "  TLS encrypts the events and lets Tenable OT verify it is really talking to this server."
+        printf "${BOLD}  %s [Y/n]:${R} " "Encrypt syslog with TLS? (recommended)"
+        IFS= read -r _ans <"$_TTY" || _ans=""
+        if [[ "${_ans,,}" == "n" || "${_ans,,}" == "no" ]]; then
+            _warn "Syslog without TLS — events cross the network unencrypted."
+        elif ! command -v openssl &>/dev/null; then
+            _warn "openssl is not installed — syslog stays unencrypted (install openssl and re-run to enable TLS)."
+        else
+            OT_SYSLOG_TLS="true"
+            _ok "TLS on — a certificate for this server is created in Step 4 and handed to Tenable OT in Step 8."
+        fi
         if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
             _warn "ufw is active — allow the ports from Tenable OT, e.g.: ufw allow from <OT-IP> to any port ${OT_SYSLOG_APPROVE_PORT} proto tcp"
         fi
@@ -882,6 +894,37 @@ _hdr "Step 4 — Writing config"
 mkdir -p "$INSTALL_DIR/logs"
 chown 1001:1001 "$INSTALL_DIR/logs" 2>/dev/null || true
 CONFIG_FILE="$INSTALL_DIR/config.env"
+mkdir -p "$INSTALL_DIR/certs"
+chown 1001:1001 "$INSTALL_DIR/certs" 2>/dev/null || true
+chmod 750 "$INSTALL_DIR/certs"
+
+# Self-signed certificate for the syslog TLS listener. Tenable OT gets it as CA certificate
+# (Step 8) and verifies it on every connection. Reused on re-install while this host's IP
+# is still in it; otherwise replaced (re-run Step 8 / --setup-ot-syslog to hand it over).
+if [[ "$OT_SYSLOG_TLS" == "true" ]]; then
+    OT_HOST="${OT_URL#*://}"; OT_HOST="${OT_HOST%%/*}"; OT_HOST="${OT_HOST%%:*}"
+    SYSLOG_IP="$(ip route get "$OT_HOST" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')"
+    SYSLOG_IP="${SYSLOG_IP:-$(hostname -I | awk '{print $1}')}"
+    CRT="$INSTALL_DIR/certs/syslog.crt"; KEY="$INSTALL_DIR/certs/syslog.key"
+    if [[ -s "$CRT" && -s "$KEY" ]] && openssl x509 -in "$CRT" -noout -ext subjectAltName 2>/dev/null | grep -q "IP Address:${SYSLOG_IP}\b" \
+            && openssl x509 -in "$CRT" -noout -checkend $((30*86400)) &>/dev/null; then
+        _ok "Syslog TLS certificate kept ($CRT)."
+    else
+        _info "Creating the syslog TLS certificate for ${SYSLOG_IP}…"
+        ( umask 077
+          openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 1825 \
+              -keyout "$KEY" -out "$CRT" -subj "/CN=ot-fortiquarantine syslog" \
+              -addext "subjectAltName=IP:${SYSLOG_IP},DNS:$(hostname)" \
+              -addext "basicConstraints=critical,CA:TRUE" \
+              -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign" \
+              -addext "extendedKeyUsage=serverAuth" &>/dev/null ) \
+            || { _err "Could not create the TLS certificate."; exit 1; }
+        _ok "Certificate created: $CRT (valid 5 years, $(openssl x509 -in "$CRT" -noout -fingerprint -sha256 | cut -d= -f2 | cut -c1-23)…)"
+    fi
+    chown 1001:1001 "$CRT" "$KEY" 2>/dev/null || true
+    chmod 644 "$CRT"; chmod 600 "$KEY"
+    OT_SYSLOG_TLS_CERT="/app/certs/syslog.crt"; OT_SYSLOG_TLS_KEY="/app/certs/syslog.key"
+fi
 
 # Create with restrictive permissions BEFORE writing secrets into it.
 ( umask 077; : > "$CONFIG_FILE" )
@@ -898,7 +941,7 @@ chmod 640 "$CONFIG_FILE"
               FMG_AUTO_INSTALL FMG_PUSH_MODE FMG_WORKSPACE FMG_TARGETS "" \
               FGT_URL FGT_API_KEY FGT_USERNAME FGT_PASSWORD "" \
               PROTECTED_IPS "" \
-              OT_SYSLOG_ENABLED OT_SYSLOG_APPROVE_PORT OT_SYSLOG_AUTO_PORT "" \
+              OT_SYSLOG_ENABLED OT_SYSLOG_APPROVE_PORT OT_SYSLOG_AUTO_PORT OT_SYSLOG_TLS_CERT OT_SYSLOG_TLS_KEY "" \
               WATCH_ENABLED WATCH_MODE WATCH_MIN_SEVERITY WATCH_WEBHOOK_URL "" \
               TLS_VERIFY "" \
               SYSLOG_HOST SYSLOG_PORT SYSLOG_PROTO; do
@@ -928,6 +971,7 @@ ${COMPOSE_BUILD}
       - ./config.env
     volumes:
       - ./logs:/app/logs
+      - ./certs:/app/certs:ro
     network_mode: host
     # Runs the syslog trigger / watcher when enabled, otherwise idles for docker-exec use.
     command: ["--service"]
