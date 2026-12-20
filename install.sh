@@ -33,19 +33,49 @@ _field() {
 }
 # All input helpers store their result in _REPLY — no $() subshell needed.
 # This avoids set -e / read interaction bugs that cause silent exits.
+#
+# Answers are read from the terminal (/dev/tty), not stdin: with the documented
+# `curl … | sudo bash` install, stdin IS the script, so `read` would swallow
+# the installer's own source lines instead of the user's answers.
+if [[ -r /dev/tty ]] && { : </dev/tty; } 2>/dev/null; then
+    _TTY=/dev/tty
+else
+    _TTY=/dev/stdin
+fi
 _REPLY=""
 _ask() {
     local prompt="$1" default="${2:-}"
     local hint="${default:+  ${DIM}[${default}]${R}}"
     printf "${BOLD}  %s${R}%b: " "$prompt" "$hint"
-    IFS= read -r _REPLY || _REPLY=""
+    IFS= read -r _REPLY <"$_TTY" || _REPLY=""
     _REPLY="${_REPLY:-$default}"
 }
 _ask_secret() {
     local prompt="$1"
     printf "${BOLD}  %s${R}: " "$prompt"
-    IFS= read -rs _REPLY || _REPLY=""
+    IFS= read -rs _REPLY <"$_TTY" || _REPLY=""
     echo
+}
+# Escape a string for use inside a JSON string literal (no python3 needed —
+# minimal Oracle Linux / RHEL hosts don't ship it).
+_json_esc() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"; s="${s//$'\n'/\\n}"
+    printf '%s' "$s"
+}
+# Single-quote a value for config.env. docker compose (v2) takes single-quoted
+# env_file values literally — unquoted values would have '$' expanded and ' #'
+# treated as a comment, silently corrupting passwords.
+_env_quote() {
+    printf "'%s'" "$1"
+}
+_no_squote() {
+    # Values are single-quoted in config.env, so they cannot contain a single quote.
+    if [[ "$1" == *"'"* ]]; then
+        _warn "Single quotes (') are not supported in this value. Please use a different one."
+        return 1
+    fi
 }
 _choose() {
     # Sets _REPLY to the chosen index (1-based)
@@ -56,7 +86,7 @@ _choose() {
     done
     while true; do
         printf "${BOLD}  Choice [1]:${R} "
-        IFS= read -r _REPLY || _REPLY=""
+        IFS= read -r _REPLY <"$_TTY" || _REPLY=""
         _REPLY="${_REPLY:-1}"
         if [[ "$_REPLY" =~ ^[0-9]+$ ]] && (( _REPLY >= 1 && _REPLY <= ${#opts[@]} )); then
             return
@@ -66,16 +96,21 @@ _choose() {
 }
 _confirm() {
     local ans
-    printf "${BOLD}  $1 [y/N]:${R} "
-    IFS= read -r ans || ans=""
+    printf "${BOLD}  %s [y/N]:${R} " "$1"
+    IFS= read -r ans <"$_TTY" || ans=""
     [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]
 }
 
 # ── Detect if running on the Tenable OT Security appliance (ICP) ─────────────
+# Only a hint for the default URL — the user still confirms it.
+# Match unit NAMES only (descriptions like "Tenable Nessus Agent" caused false hits),
+# and use curl -f so any random web server on localhost:443 does not count.
 ON_ICP=false
-if systemctl list-units --type=service --state=active 2>/dev/null | grep -qi "tenable\|ot-security\|ot_security"; then
+# Captured first: with pipefail, `… | grep -q` can report false on a match (SIGPIPE upstream).
+_UNITS="$(systemctl list-units --type=service --state=active --no-legend --plain 2>/dev/null | awk '{print $1}' || true)"
+if grep -qiE "ot-security|ot_security|^icp" <<<"$_UNITS"; then
     ON_ICP=true
-elif curl -sk --max-time 2 https://localhost/api/v1/health &>/dev/null; then
+elif curl -skf --max-time 2 https://localhost/api/v1/health &>/dev/null; then
     ON_ICP=true
 fi
 
@@ -107,8 +142,20 @@ echo
 # ── Step 1: Docker ────────────────────────────────────────────────────────────
 _hdr "Step 1 — Docker"
 
-if command -v docker &>/dev/null && docker info &>/dev/null 2>&1; then
+if command -v docker &>/dev/null && ! docker info &>/dev/null; then
+    # Installed but stopped — start it instead of reinstalling over an existing setup.
+    _info "Docker is installed but not running — starting it…"
+    systemctl enable --now docker || { _err "Could not start Docker. Check: systemctl status docker"; exit 1; }
+fi
+
+if command -v docker &>/dev/null && docker info &>/dev/null; then
     _ok "Docker is installed and running ($(docker --version | cut -d' ' -f3 | tr -d ','))"
+elif ! curl -s -o /dev/null --max-time 5 https://download.docker.com; then
+    _err "Docker is not installed and download.docker.com is not reachable (offline host)."
+    echo "  Install Docker Engine and the Docker Compose plugin from your OS vendor's media"
+    echo "  or an internal repository, then run this installer again. Everything else —"
+    echo "  including the application image in the offline bundle — needs no internet."
+    exit 1
 else
     _info "Docker not found — installing…"
     if command -v apt-get &>/dev/null; then
@@ -126,7 +173,8 @@ else
     elif command -v dnf &>/dev/null; then
         dnf install -y -q dnf-plugins-core
         dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo 2>/dev/null || true
-        dnf install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin
+        # --allowerasing: RHEL/Oracle Linux 8 ship podman/runc, which conflict with containerd.io
+        dnf install -y -q --allowerasing docker-ce docker-ce-cli containerd.io docker-compose-plugin
     elif command -v yum &>/dev/null; then
         yum install -y -q yum-utils
         yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
@@ -139,10 +187,36 @@ else
     _ok "Docker installed and started."
 fi
 
+if ! docker compose version &>/dev/null; then
+    _err "The Docker Compose plugin ('docker compose') is missing."
+    echo "  Install it (package: docker-compose-plugin), then run this installer again."
+    exit 1
+fi
+
 # ── Step 2: Source code ───────────────────────────────────────────────────────
 _hdr "Step 2 — Source code"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Offline bundle: a pre-built image next to the installer (see build_installer.sh --offline).
+OFFLINE_IMAGE=""
+for _img in "$SCRIPT_DIR"/ot-fortiquarantine-image-*.tar.gz; do
+    [[ -f "$_img" ]] && OFFLINE_IMAGE="$_img"
+done
+if [[ -n "$OFFLINE_IMAGE" ]]; then
+    _info "Offline bundle detected: $(basename "$OFFLINE_IMAGE")"
+    if [[ -f "$SCRIPT_DIR/SHA256SUMS" ]]; then
+        if (cd "$SCRIPT_DIR" && grep " $(basename "$OFFLINE_IMAGE")\$" SHA256SUMS | sha256sum -c --status -); then
+            _ok "Image checksum verified."
+        else
+            _err "Checksum of $(basename "$OFFLINE_IMAGE") does NOT match SHA256SUMS — the file is damaged or was modified."
+            exit 1
+        fi
+    else
+        _warn "No SHA256SUMS next to the image — integrity cannot be verified."
+        _confirm "Continue anyway?" || exit 1
+    fi
+fi
 
 if [[ -f "$SCRIPT_DIR/quarantine.py" && -d "$SCRIPT_DIR/lib" ]]; then
     _info "Using source from script directory: $SCRIPT_DIR"
@@ -156,6 +230,7 @@ elif [[ -n "$_EMBEDDED_SRC" ]]; then
     _ok "Source extracted from installer."
 elif command -v git &>/dev/null && curl -sf --max-time 5 "https://github.com" &>/dev/null; then
     _info "Cloning from GitHub…"
+    rm -rf /tmp/ot-fortiquarantine-src   # a leftover from a previous run makes git clone fail
     git clone --depth=1 "$GITHUB_REPO" /tmp/ot-fortiquarantine-src 2>&1 | sed 's/^/    /'
     SOURCE_DIR="/tmp/ot-fortiquarantine-src"
     _ok "Source cloned."
@@ -169,8 +244,156 @@ else
 fi
 
 mkdir -p "$INSTALL_DIR"
-cp -r "$SOURCE_DIR/." "$INSTALL_DIR/"
+# Copy only what the container needs. Copying the whole directory also copied a
+# developer's .env (live credentials), .venv, decks and scratch scripts into
+# /opt — and failed outright when re-run from $INSTALL_DIR itself.
+if [[ "$(cd "$SOURCE_DIR" && pwd -P)" != "$(cd "$INSTALL_DIR" && pwd -P)" ]]; then
+    rm -rf "$INSTALL_DIR/lib"
+    cp -r "$SOURCE_DIR/quarantine.py" "$SOURCE_DIR/lib" "$SOURCE_DIR/Dockerfile" "$INSTALL_DIR/"
+    for f in config.example.env requirements.txt README.md; do
+        [[ -f "$SOURCE_DIR/$f" ]] && cp "$SOURCE_DIR/$f" "$INSTALL_DIR/"
+    done
+    find "$INSTALL_DIR/lib" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+fi
 _ok "Files installed to $INSTALL_DIR"
+
+mkdir -p "$INSTALL_DIR/logs"
+chown 1001:1001 "$INSTALL_DIR/logs" 2>/dev/null || true
+
+# The image is prepared before the questions: the installer uses it to create the
+# least-privilege API users (Python, no host dependencies, works offline).
+cd "$INSTALL_DIR"
+if [[ -n "$OFFLINE_IMAGE" ]]; then
+    _info "Loading bundled Docker image (no internet needed)…"
+    if ! docker load -i "$OFFLINE_IMAGE" >"$INSTALL_DIR/logs/docker-load.log" 2>&1; then
+        _err "docker load failed. See $INSTALL_DIR/logs/docker-load.log"
+        exit 1
+    fi
+    docker image inspect ot-fortiquarantine:latest &>/dev/null \
+        || { _err "The bundle did not contain ot-fortiquarantine:latest."; exit 1; }
+    _ok "Docker image loaded ($(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' ot-fortiquarantine:latest 2>/dev/null || echo '?'))."
+else
+    _info "Building Docker image (this may take a minute)…"
+    # BuildKit prefixes every line (errors included) with '#', so output is logged, not filtered.
+    BUILD_LOG="$INSTALL_DIR/logs/docker-build.log"
+    if ! docker build -t ot-fortiquarantine:latest "$INSTALL_DIR" >"$BUILD_LOG" 2>&1; then
+        _err "Docker image build failed. Last lines of $BUILD_LOG:"
+        tail -n 25 "$BUILD_LOG" | sed 's/^/    /'
+        if ! curl -s -o /dev/null --max-time 5 https://registry-1.docker.io/v2/; then
+            echo "    The host cannot reach Docker Hub. Use the offline bundle instead:"
+            echo "    bash build_installer.sh --offline   (on a machine with internet)"
+        fi
+        exit 1
+    fi
+    _ok "Docker image built."
+fi
+
+# ── API user provisioning helpers ─────────────────────────────────────────────
+# _provision fmg|fgt URL ADMIN_USER ADMIN_PASS ADOM_OR_VDOM
+# Runs `quarantine.py --provision` in a throwaway container. The admin login is passed
+# on stdin (never in arguments or environment, so not visible in ps / docker inspect)
+# and is not stored. Sets PROV_KEY, PROV_WORKSPACE, PROV_HOST; returns 1 on failure.
+PROV_KEY=""; PROV_WORKSPACE=""; PROV_HOST=""
+_provision() {
+    local kind="$1" url="$2" user="$3" pass="$4" scope="$5" out line err_log
+    PROV_KEY=""; PROV_WORKSPACE=""; PROV_HOST=""
+    err_log="$(mktemp)"
+    _info "Creating the API user on the $([[ $kind == fmg ]] && echo FortiManager || echo FortiGate)…"
+    if ! out=$(printf 'url=%s\nusername=%s\npassword=%s\nadom=%s\nvdom=%s\n' "$url" "$user" "$pass" "$scope" "$scope" \
+            | docker run --rm -i --network host -e TLS_VERIFY=false \
+                -v "$INSTALL_DIR/logs:/app/logs" ot-fortiquarantine:latest --provision "$kind" 2>"$err_log"); then
+        _err "Could not create the API user: $(grep -m1 '^OTQ_ERROR=' <<< "$out" | cut -d= -f2-)"
+        sed 's/^/    /' "$err_log" | tail -n 5
+        rm -f "$err_log"
+        return 1
+    fi
+    rm -f "$err_log"
+    while IFS= read -r line; do
+        case "$line" in
+            OTQ_API_KEY=*)       PROV_KEY="${line#*=}" ;;
+            OTQ_WORKSPACE=*)     PROV_WORKSPACE="${line#*=}" ;;
+            OTQ_TRUSTED_HOST=*)  PROV_HOST="${line#*=}" ;;
+            OTQ_USER=*)          _ok "API user:     ${line#*=}" ;;
+            OTQ_PROFILE=*)       _ok "Admin profile: ${line#*=}" ;;
+            OTQ_RIGHT=*)         echo -e "      ${DIM}${line#*=}${R}" ;;
+            OTQ_WARNING=*)       _warn "${line#*=}" ;;
+        esac
+    done <<< "$out"
+    _ok "Trusted host: ${PROV_HOST} (the API user only works from this server)"
+    PROV_MANUAL="$(grep '^OTQ_MANUAL=' <<< "$out" | cut -d= -f2- || true)"
+    return 0
+}
+
+# FortiGate token prompt with verification. Sets FGT_API_KEY.
+_ask_fgt_token() {
+    _field "FortiGate — REST API Token" \
+        "Token shown once when the REST API Admin was created. Input is hidden." \
+        "FortiGate → System → Administrators → Create New → REST API Admin"
+    while true; do
+        _ask_secret "API token"; FGT_API_KEY="$_REPLY"
+        [[ -z "$FGT_API_KEY" ]] && { _warn "Token cannot be empty."; continue; }
+        _no_squote "$FGT_API_KEY" || continue
+        _verify_fgt_token && break
+    done
+}
+
+_verify_fgt_token() {
+    _info "Verifying FortiGate token…"
+    FGT_CODE=$(printf 'Authorization: Bearer %s\n' "$FGT_API_KEY" | curl -sk -o /dev/null -w "%{http_code}" --max-time 10 \
+        -H @- "${FGT_URL}/api/v2/cmdb/firewall/addrgrp?format=name" 2>/dev/null || true)
+    FGT_CODE="${FGT_CODE:-000}"
+    if [[ "$FGT_CODE" == "200" ]]; then
+        _ok "FortiGate token verified."
+        return 0
+    fi
+    _warn "FortiGate returned HTTP ${FGT_CODE}. Check the URL, token, trusted hosts and admin profile."
+    return 1
+}
+
+# FortiGate admin login (username + password), sets FGT_USERNAME / FGT_PASSWORD.
+_ask_fgt_admin() {
+    local hint="$1"
+    _field "FortiGate — Admin Username" "$hint"
+    while true; do
+        _ask "Username" "admin"; FGT_USERNAME="$_REPLY"
+        [[ -z "$FGT_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
+        break
+    done
+    _field "FortiGate — Admin Password" "Input is hidden."
+    while true; do
+        _ask_secret "Password"; FGT_PASSWORD="$_REPLY"
+        [[ -z "$FGT_PASSWORD" ]] && { _warn "Password cannot be empty."; continue; }
+        _no_squote "$FGT_PASSWORD" || continue
+        break
+    done
+}
+
+# Full FortiGate authentication dialog. $1 = "allow-password" to offer stored admin login.
+_fgt_auth() {
+    local opts=("Create a dedicated API user for me  (recommended — uses an admin login once, not stored)"
+                "I already have a REST API token")
+    [[ "${1:-}" == "allow-password" ]] && opts+=("Admin username + password  (stored in config.env)")
+    _field "FortiGate — Authentication" "How the tool logs in to the FortiGate."
+    _choose "Authentication method:" "${opts[@]}"
+    case "$_REPLY" in
+        1)
+            while true; do
+                _ask_fgt_admin "A super_admin account, used ONCE to create a dedicated API user (address objects only, this server only). Not stored."
+                if _provision fgt "$FGT_URL" "$FGT_USERNAME" "$FGT_PASSWORD" "root"; then
+                    FGT_USERNAME=""; FGT_PASSWORD=""
+                    FGT_API_KEY="$PROV_KEY"
+                    if _verify_fgt_token; then return 0; fi
+                    _warn "The new token does not work yet — enter it manually or retry."
+                fi
+                FGT_USERNAME=""; FGT_PASSWORD=""
+                _choose "What now?" "Try again with another admin account" "Enter an existing REST API token"
+                [[ "$_REPLY" == "2" ]] && { _ask_fgt_token; return 0; }
+            done
+            ;;
+        2) _ask_fgt_token ;;
+        3) _ask_fgt_admin "The admin account the tool will use on the firewall (stored in config.env)." ;;
+    esac
+}
 
 # ── Step 3: Configuration ─────────────────────────────────────────────────────
 _hdr "Step 3 — Configuration"
@@ -187,28 +410,34 @@ MODE_CHOICE="$_REPLY"  # 1 = FMG, 2 = FGT
 echo
 
 # Shared defaults
-FMG_URL=""; FMG_USERNAME=""; FMG_PASSWORD=""; FMG_ADOM="root"
-FMG_DEVICE_NAME=""; FMG_QUARANTINE_GROUP="OT-Quarantine"; FMG_AUTO_INSTALL="false"
-FGT_URL=""; FGT_USERNAME="admin"; FGT_PASSWORD=""
+FMG_URL=""; FMG_USERNAME=""; FMG_PASSWORD=""; FMG_API_KEY=""; FMG_ADOM="root"
+FMG_DEVICE_NAME=""; FMG_QUARANTINE_GROUP="OT-Quarantine"; FMG_AUTO_INSTALL="false"; FMG_PUSH_MODE="fortimanager"
+FMG_WORKSPACE="auto"; PROV_MANUAL=""
+WATCH_ENABLED="false"; WATCH_MODE="approve"; WATCH_MIN_SEVERITY="High"; WATCH_WEBHOOK_URL=""
+FGT_URL=""; FGT_USERNAME=""; FGT_PASSWORD=""; FGT_API_KEY=""
+PROTECTED_IPS=""
 
 # ══════════════════════════════════════════════════════════════════════════════
 # OT Security questions — identical for both modes
 # ══════════════════════════════════════════════════════════════════════════════
 
 # 1 ── OT Security URL ─────────────────────────────────────────────────────────
+OT_URL_DEFAULT="https://10.0.0.222"
 if [[ "$ON_ICP" == "true" ]]; then
-    OT_URL="https://localhost"
-    _ok "Detected: running on the Tenable OT Security appliance — using https://localhost"
-else
+    OT_URL_DEFAULT="https://localhost"
+    _info "This looks like the Tenable OT Security appliance — suggesting https://localhost"
+fi
+_ask_ot_url() {
     _field "Tenable OT Security — Appliance URL  [1]" \
         "The URL of your Tenable OT Security appliance — the same address you open in a browser to log in." \
         "Example: https://10.0.0.222"
     while true; do
-        _ask "Appliance URL" "https://10.0.0.222"; OT_URL="${_REPLY%/}"
+        _ask "Appliance URL" "$OT_URL_DEFAULT"; OT_URL="${_REPLY%/}"
         [[ -z "$OT_URL" ]] && { _warn "URL cannot be empty."; continue; }
         break
     done
-fi
+}
+_ask_ot_url
 
 # 2 ── OT Security API key ─────────────────────────────────────────────────────
 _field "Tenable OT Security — API Key  [2]" \
@@ -221,19 +450,26 @@ while true; do
         _warn "API key cannot be empty. Please try again."
         continue
     fi
+    _no_squote "$OT_API_KEY" || continue
     _info "Verifying API key against ${OT_URL}…"
-    HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
+    # Header passed via stdin (-H @-) so the key does not show up in `ps` output.
+    HTTP_CODE=$(printf 'X-APIKeys: key=%s\n' "$OT_API_KEY" | curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
         -X POST "${OT_URL}/graphql" \
         -H "Content-Type: application/json" \
-        -H "X-APIKeys: key=${OT_API_KEY}" \
-        -d '{"query":"{ policyFindings(first: 1) { nodes { id } } }"}' 2>/dev/null || echo "000")
+        -H @- \
+        -d '{"query":"{ policyFindings(first: 1) { nodes { id } } }"}' 2>/dev/null || true)
+    HTTP_CODE="${HTTP_CODE:-000}"
     if [[ "$HTTP_CODE" == "200" ]]; then
         _ok "API key verified successfully."
         break
     elif [[ "$HTTP_CODE" == "401" || "$HTTP_CODE" == "403" ]]; then
         _warn "API key rejected (HTTP ${HTTP_CODE}). Please check and re-enter."
     elif [[ "$HTTP_CODE" == "000" ]]; then
-        _warn "Could not reach ${OT_URL} — check the URL or network. Re-enter to try again."
+        # Unreachable: the URL is the likely culprit — let the user fix it instead of
+        # looping on the API key forever.
+        _warn "Could not reach ${OT_URL} — check the URL or network."
+        OT_URL_DEFAULT="$OT_URL"
+        _ask_ot_url
     else
         _warn "Unexpected response (HTTP ${HTTP_CODE}). Re-enter to try again."
     fi
@@ -251,9 +487,11 @@ while true; do
     _ask "FortiManager URL" "https://10.0.0.200"; FMG_URL="${_REPLY%/}"
     if [[ -z "$FMG_URL" ]]; then _warn "FortiManager URL cannot be empty."; continue; fi
     _info "Checking FortiManager is reachable at ${FMG_URL}…"
+    # curl already prints 000 on failure; `|| echo 000` used to make that "000000",
+    # which counted as reachable. Only treat real HTTP status codes as success.
     HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
-        "${FMG_URL}/jsonrpc" 2>/dev/null || echo "000")
-    if [[ "$HTTP_CODE" != "000" ]]; then
+        "${FMG_URL}/jsonrpc" 2>/dev/null || true)
+    if [[ "$HTTP_CODE" =~ ^[1-5][0-9][0-9]$ ]]; then
         _ok "FortiManager is reachable."
         break
     fi
@@ -261,38 +499,85 @@ while true; do
 done
 
 # 4 ── FortiManager credentials ───────────────────────────────────────────────
-_field "FortiManager — Admin Username  [4]" \
-    "The admin account the tool will use to manage address objects and push policies."
-while true; do
-    _ask "Username" "admin"; FMG_USERNAME="$_REPLY"
-    [[ -z "$FMG_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
-    break
-done
+FMG_SESSION=""; FMG_API_KEY=""; FMG_PROVISION="false"; FMG_WORKSPACE="auto"
+_field "FortiManager — Authentication  [4]" \
+    "How the tool logs in to FortiManager." \
+    "API key = dedicated 'API user' with only the rights it needs (FortiManager 7.2.2+). Recommended."
+_choose "Authentication method:" \
+    "Create a dedicated API user for me  (recommended — uses an admin login once, not stored)" \
+    "I already have an API key" \
+    "Admin username + password  (stored in config.env; for FortiManager older than 7.2.2)"
+FMG_AUTH_CHOICE="$_REPLY"
 
-_field "FortiManager — Admin Password  [5]" \
-    "Password for the FortiManager admin account above. Input is hidden."
-FMG_SESSION=""
-while true; do
-    _ask_secret "Password"; FMG_PASSWORD="$_REPLY"
-    if [[ -z "$FMG_PASSWORD" ]]; then _warn "Password cannot be empty."; continue; fi
-    _info "Verifying FortiManager credentials…"
-    FMG_LOGIN_RESP=$(curl -sk --max-time 10 \
-        -X POST "${FMG_URL}/jsonrpc" \
-        -H "Content-Type: application/json" \
-        -d "{\"id\":1,\"method\":\"exec\",\"params\":[{\"url\":\"/sys/login/user\",\"data\":{\"user\":\"${FMG_USERNAME}\",\"passwd\":\"${FMG_PASSWORD}\"}}]}" \
-        2>/dev/null || echo "")
-    if echo "$FMG_LOGIN_RESP" | grep -q '"code":0'; then
-        _ok "FortiManager credentials verified."
-        FMG_SESSION=$(echo "$FMG_LOGIN_RESP" | grep -o '"session":"[^"]*"' | cut -d'"' -f4 || true)
+_ask_fmg_key() {
+    _field "FortiManager — API Key  [5]" \
+        "Key generated for the FortiManager API user. Input is hidden." \
+        "Created with:  execute api-user generate-key <api-user-name>  (FortiManager CLI)"
+    while true; do
+        _ask_secret "API key"; FMG_API_KEY="$_REPLY"
+        [[ -z "$FMG_API_KEY" ]] && { _warn "API key cannot be empty."; continue; }
+        _no_squote "$FMG_API_KEY" || continue
+        _info "Verifying FortiManager API key…"
+        FMG_LOGIN_RESP=$(printf 'Authorization: Bearer %s\n' "$FMG_API_KEY" | curl -sk --max-time 10 \
+            -X POST "${FMG_URL}/jsonrpc" \
+            -H "Content-Type: application/json" \
+            -H @- \
+            -d '{"id":1,"method":"get","params":[{"url":"/sys/status"}]}' \
+            2>/dev/null || true)
+        if echo "$FMG_LOGIN_RESP" | grep -qE '"code": ?0[,}[:space:]]'; then
+            _ok "FortiManager API key verified."
+            break
+        elif [[ -z "$FMG_LOGIN_RESP" ]]; then
+            _warn "No response from FortiManager — check URL or network."
+        else
+            _warn "FortiManager rejected the key. Check the key, the API user's trusted hosts and JSON API access (Read-Write)."
+        fi
+    done
+}
+
+_ask_fmg_admin() {
+    _field "FortiManager — Admin Username  [5]" "$1"
+    while true; do
+        _ask "Username" "admin"; FMG_USERNAME="$_REPLY"
+        [[ -z "$FMG_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
         break
-    elif echo "$FMG_LOGIN_RESP" | grep -qE '"code":-6|"code": -6'; then
-        _warn "Login failed — invalid username or password. Please try again."
-    elif [[ -z "$FMG_LOGIN_RESP" ]]; then
-        _warn "No response from FortiManager — check URL or network."
-    else
-        _warn "Unexpected response from FortiManager. Check credentials and try again."
-    fi
-done
+    done
+
+    _field "FortiManager — Admin Password  [5b]" \
+        "Password for the FortiManager admin account above. Input is hidden."
+    while true; do
+        _ask_secret "Password"; FMG_PASSWORD="$_REPLY"
+        if [[ -z "$FMG_PASSWORD" ]]; then _warn "Password cannot be empty."; continue; fi
+        _no_squote "$FMG_PASSWORD" || continue
+        _info "Verifying FortiManager credentials…"
+        # Escaped in bash (python3 is often missing) and sent via stdin so the
+        # password is neither broken by quotes nor visible in `ps`.
+        FMG_LOGIN_BODY="{\"id\":1,\"method\":\"exec\",\"params\":[{\"url\":\"/sys/login/user\",\"data\":{\"user\":\"$(_json_esc "$FMG_USERNAME")\",\"passwd\":\"$(_json_esc "$FMG_PASSWORD")\"}}]}"
+        FMG_LOGIN_RESP=$(printf '%s' "$FMG_LOGIN_BODY" | curl -sk --max-time 10 \
+            -X POST "${FMG_URL}/jsonrpc" \
+            -H "Content-Type: application/json" \
+            --data-binary @- \
+            2>/dev/null || true)
+        if echo "$FMG_LOGIN_RESP" | grep -qE '"code": ?0[,}[:space:]]'; then
+            _ok "FortiManager credentials verified."
+            FMG_SESSION=$(echo "$FMG_LOGIN_RESP" | grep -oE '"session": ?"[^"]*"' | cut -d'"' -f4 || true)
+            break
+        elif echo "$FMG_LOGIN_RESP" | grep -qE '"code": ?-6'; then
+            _warn "Login failed — invalid username or password. Please try again."
+        elif [[ -z "$FMG_LOGIN_RESP" ]]; then
+            _warn "No response from FortiManager — check URL or network."
+        else
+            _warn "Unexpected response from FortiManager. Check credentials and try again."
+        fi
+    done
+}
+
+case "$FMG_AUTH_CHOICE" in
+    1) FMG_PROVISION="true"
+       _ask_fmg_admin "An administrator allowed to manage admin accounts (e.g. 'admin'). Used ONCE to create the API user — not stored." ;;
+    2) _ask_fmg_key ;;
+    *) _ask_fmg_admin "The admin account the tool will use to manage address objects and push policies." ;;
+esac
 
 # 5 ── FortiManager ADOM ───────────────────────────────────────────────────────
 _field "FortiManager — ADOM  [6]" \
@@ -304,22 +589,86 @@ while true; do
     break
 done
 
+# 5b ── Create the least-privilege API user ────────────────────────────────────
+if [[ "$FMG_PROVISION" == "true" ]]; then
+    # Close the session opened while verifying the admin login; it is not needed any more.
+    if [[ -n "$FMG_SESSION" ]]; then
+        curl -sk --max-time 5 -X POST "${FMG_URL}/jsonrpc" -H "Content-Type: application/json" \
+            -d "{\"id\":3,\"method\":\"exec\",\"params\":[{\"url\":\"/sys/logout\"}],\"session\":\"${FMG_SESSION}\"}" \
+            &>/dev/null || true
+        FMG_SESSION=""
+    fi
+    if _provision fmg "$FMG_URL" "$FMG_USERNAME" "$FMG_PASSWORD" "$FMG_ADOM"; then
+        [[ -n "$PROV_WORKSPACE" ]] && FMG_WORKSPACE="$PROV_WORKSPACE"
+        echo
+        echo -e "  ${BOLD}Last step — generate the API key on FortiManager${R} (FortiManager only shows a key once,"
+        echo -e "  so it cannot be read back through the API):"
+        while IFS= read -r step; do echo -e "    ${CYN}${step}${R}"; done <<< "$PROV_MANUAL"
+        _ask_fmg_key
+        FMG_USERNAME=""; FMG_PASSWORD=""          # the admin login is not kept
+        _ok "The admin password is not stored — config.env only holds the API key."
+    else
+        _choose "How should the tool log in instead?" \
+            "Enter an existing API key" \
+            "Use this admin username + password  (stored in config.env)"
+        if [[ "$_REPLY" == "1" ]]; then
+            _ask_fmg_key; FMG_USERNAME=""; FMG_PASSWORD=""
+        fi
+    fi
+fi
+
+# 5c ── Check the API key can really reach the ADOM's objects ──────────────────
+# /sys/status succeeds with almost any rights; reading the ADOM's address groups proves
+# the profile covers what quarantining needs (e.g. 'adom-policy-packages' on FMG 7.x/8.0).
+if [[ -n "$FMG_API_KEY" ]]; then
+    _info "Checking the API user's rights in ADOM '${FMG_ADOM}'…"
+    PERM_RESP=$(printf 'Authorization: Bearer %s\n' "$FMG_API_KEY" | curl -sk --max-time 10 \
+        -X POST "${FMG_URL}/jsonrpc" -H "Content-Type: application/json" -H @- \
+        -d "{\"id\":4,\"method\":\"get\",\"params\":[{\"url\":\"/pm/config/adom/$(_json_esc "$FMG_ADOM")/obj/firewall/addrgrp\",\"fields\":[\"name\"]}]}" \
+        2>/dev/null || true)
+    if echo "$PERM_RESP" | grep -qE '"code": ?0[,}[:space:]]'; then
+        _ok "API user can read and manage objects in ADOM '${FMG_ADOM}'."
+    elif echo "$PERM_RESP" | grep -qE '"code": ?-11'; then
+        _warn "The API user has NO permission for objects in ADOM '${FMG_ADOM}'."
+        echo "    Give its admin profile 'Policy Packages & Objects' read-write (adom-policy-packages),"
+        echo "    and make sure the user is allowed in this ADOM — or re-run the installer and let it create the user."
+    else
+        _warn "Could not verify the API user's object rights (unexpected answer) — check after installation."
+    fi
+fi
+
 # 6 ── FortiGate device name in FortiManager ───────────────────────────────────
 _field "FortiManager — FortiGate Device Name  [7]" \
     "The name of your FortiGate as it appears in FortiManager's Device Manager list." \
     "Where to find it: FortiManager → Device Manager → 'Device Name' column."
 
-if [[ -n "$FMG_SESSION" ]]; then
+if [[ -n "$FMG_SESSION" || -n "$FMG_API_KEY" ]]; then
     _info "Querying FortiManager for registered FortiGate devices…"
-    DEVICE_RESP=$(curl -sk --max-time 10 \
-        -X POST "${FMG_URL}/jsonrpc" \
-        -H "Content-Type: application/json" \
-        -d "{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/dvmdb/adom/${FMG_ADOM}/device\"}],\"session\":\"${FMG_SESSION}\"}" \
-        2>/dev/null || echo "")
+    ADOM_ESC="$(_json_esc "$FMG_ADOM")"
+    if [[ -n "$FMG_API_KEY" ]]; then
+        DEVICE_RESP=$(printf 'Authorization: Bearer %s\n' "$FMG_API_KEY" | curl -sk --max-time 10 \
+            -X POST "${FMG_URL}/jsonrpc" \
+            -H "Content-Type: application/json" \
+            -H @- \
+            -d "{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/dvmdb/adom/${ADOM_ESC}/device\",\"fields\":[\"name\"]}]}" \
+            2>/dev/null || true)
+    else
+        DEVICE_RESP=$(curl -sk --max-time 10 \
+            -X POST "${FMG_URL}/jsonrpc" \
+            -H "Content-Type: application/json" \
+            -d "{\"id\":2,\"method\":\"get\",\"params\":[{\"url\":\"/dvmdb/adom/${ADOM_ESC}/device\",\"fields\":[\"name\"]}],\"session\":\"${FMG_SESSION}\"}" \
+            2>/dev/null || true)
+        # Log the installer's session out again — leftover admin sessions count
+        # against FortiManager's session limit.
+        curl -sk --max-time 5 -X POST "${FMG_URL}/jsonrpc" -H "Content-Type: application/json" \
+            -d "{\"id\":3,\"method\":\"exec\",\"params\":[{\"url\":\"/sys/logout\"}],\"session\":\"${FMG_SESSION}\"}" \
+            &>/dev/null || true
+    fi
     if command -v jq &>/dev/null; then
         DEVICE_NAMES=$(echo "$DEVICE_RESP" | jq -r '.result[0].data[]?.name // empty' 2>/dev/null | sort || true)
     else
-        DEVICE_NAMES=$(echo "$DEVICE_RESP" | grep -o '"name":"[^"]*"' | cut -d'"' -f4 | grep -v "^$" | sort -u || true)
+        # Without jq this also catches nested names (e.g. VDOMs) — it is only a hint list.
+        DEVICE_NAMES=$(echo "$DEVICE_RESP" | grep -oE '"name": ?"[^"]*"' | cut -d'"' -f4 | grep -v "^$" | sort -u || true)
     fi
     if [[ -n "$DEVICE_NAMES" ]]; then
         echo "  Registered FortiGate devices in ADOM '${FMG_ADOM}':"
@@ -349,17 +698,31 @@ while true; do
     break
 done
 
-# 8 ── Auto-push ───────────────────────────────────────────────────────────────
-_field "FortiManager — Auto-push Policy  [9]" \
-    "If enabled, policy is pushed to the FortiGate automatically after every quarantine/release." \
-    "If disabled, you must push the policy manually in FortiManager."
-if _confirm "Automatically push policy to firewall after quarantine/release?"; then
-    FMG_AUTO_INSTALL="true"
-    _ok "Auto-push enabled."
-else
-    FMG_AUTO_INSTALL="false"
-    _warn "Auto-push disabled — remember to push policy manually after each quarantine/release."
-fi
+# 8 ── Push method ─────────────────────────────────────────────────────────────
+_field "FortiManager — How changes reach the FortiGate  [9]" \
+    "A FortiManager install pushes EVERYTHING pending for the device, not only the quarantine." \
+    "'Direct' updates FortiManager and sends only the quarantine objects to the FortiGate API."
+_choose "Push method:" \
+    "FortiManager install — held automatically if other changes are pending  (recommended with several FortiGates)" \
+    "Direct to FortiGate — only the quarantine objects, needs a FortiGate API token  (recommended for one FortiGate)" \
+    "No automatic push — I install from FortiManager myself"
+case "$_REPLY" in
+    1) FMG_AUTO_INSTALL="true"; FMG_PUSH_MODE="fortimanager"; _ok "Push via FortiManager install (guarded)." ;;
+    3) FMG_AUTO_INSTALL="false"; FMG_PUSH_MODE="fortimanager"
+       _warn "No automatic push — quarantines are only active after you install from FortiManager." ;;
+    2)
+        FMG_AUTO_INSTALL="true"; FMG_PUSH_MODE="direct"
+        _field "FortiGate — URL" \
+            "The FortiGate managed by this FortiManager (same address you open in a browser)."
+        while true; do
+            _ask "FortiGate URL" "https://10.0.0.1"; FGT_URL="${_REPLY%/}"
+            [[ -z "$FGT_URL" ]] && { _warn "FortiGate URL cannot be empty."; continue; }
+            break
+        done
+        _fgt_auth            # API user (created or existing) — direct push needs a token
+        _ok "Direct push enabled."
+        ;;
+esac
 
 else
 # ── Mode 2: FortiGate direct ──────────────────────────────────────────────────
@@ -373,8 +736,8 @@ while true; do
     if [[ -z "$FGT_URL" ]]; then _warn "FortiGate URL cannot be empty."; continue; fi
     _info "Checking FortiGate is reachable at ${FGT_URL}…"
     HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
-        "${FGT_URL}/" 2>/dev/null || echo "000")
-    if [[ "$HTTP_CODE" != "000" ]]; then
+        "${FGT_URL}/" 2>/dev/null || true)
+    if [[ "$HTTP_CODE" =~ ^[1-5][0-9][0-9]$ ]]; then
         _ok "FortiGate is reachable."
         break
     fi
@@ -382,21 +745,7 @@ while true; do
 done
 
 # 4 ── FortiGate credentials ───────────────────────────────────────────────────
-_field "FortiGate — Admin Username  [4]" \
-    "The admin account the tool will use on the firewall."
-while true; do
-    _ask "Username" "admin"; FGT_USERNAME="$_REPLY"
-    [[ -z "$FGT_USERNAME" ]] && { _warn "Username cannot be empty."; continue; }
-    break
-done
-
-_field "FortiGate — Admin Password  [5]" \
-    "Password for the FortiGate admin account above. Input is hidden."
-while true; do
-    _ask_secret "Password"; FGT_PASSWORD="$_REPLY"
-    [[ -z "$FGT_PASSWORD" ]] && { _warn "Password cannot be empty."; continue; }
-    break
-done
+_fgt_auth allow-password
 
 # 5 ── Quarantine group ────────────────────────────────────────────────────────
 _field "FortiGate — Quarantine Group Name  [6]" \
@@ -420,6 +769,34 @@ if _confirm "Verify TLS certificates?"; then
 else
     TLS_VERIFY="false"
     _warn "TLS verification disabled — self-signed certificates accepted."
+fi
+
+# ── Protected assets ──────────────────────────────────────────────────────────
+_field "Protected Assets  (optional)" \
+    "IPs or ranges that must NEVER be quarantined — e.g. safety PLCs, historian, domain controllers." \
+    "Comma separated, CIDR allowed: 10.0.0.5, 10.0.10.0/24. OT Security / FortiManager / FortiGate are always protected."
+_ask "Protected IPs" ""; PROTECTED_IPS="$_REPLY"
+
+# ── Watch mode ────────────────────────────────────────────────────────────────
+_field "Watch Mode  (optional)" \
+    "The tool watches Tenable OT Security for new findings and prepares quarantines." \
+    "By default every quarantine needs approval: ot-quarantine --pending / --approve <ID> / --reject <ID>"
+if _confirm "Enable watch mode?"; then
+    WATCH_ENABLED="true"
+    _choose "What should happen with a matching finding?" \
+        "Queue it for approval  (recommended)" \
+        "Quarantine automatically  (max 3/hour, never for High-criticality assets)" \
+        "Only notify"
+    case "$_REPLY" in 2) WATCH_MODE="auto" ;; 3) WATCH_MODE="notify" ;; *) WATCH_MODE="approve" ;; esac
+    _choose "Minimum severity:" "High  (recommended)" "Critical only" "Medium and above"
+    case "$_REPLY" in 2) WATCH_MIN_SEVERITY="Critical" ;; 3) WATCH_MIN_SEVERITY="Medium" ;; *) WATCH_MIN_SEVERITY="High" ;; esac
+    _field "Watch Mode — Notification Webhook  (optional)" \
+        "Slack / Mattermost / Teams incoming-webhook URL for approval requests. Empty = audit log / syslog only." \
+        "E-mail (SMTP_*) and more filters (WATCH_*) can be set later in config.env."
+    _ask "Webhook URL" ""; WATCH_WEBHOOK_URL="$_REPLY"
+    _ok "Watch mode enabled (${WATCH_MODE}, severity ≥ ${WATCH_MIN_SEVERITY})."
+else
+    _info "Watch mode disabled — enable later with WATCH_ENABLED=true in config.env."
 fi
 
 # ── Syslog ────────────────────────────────────────────────────────────────────
@@ -452,43 +829,41 @@ mkdir -p "$INSTALL_DIR/logs"
 chown 1001:1001 "$INSTALL_DIR/logs" 2>/dev/null || true
 CONFIG_FILE="$INSTALL_DIR/config.env"
 
-cat > "$CONFIG_FILE" <<EOF
-# ot-fortiquarantine — generated by install.sh on $(date +%Y-%m-%d)
-
-OT_URL=${OT_URL}
-OT_API_KEY=${OT_API_KEY}
-
-FMG_URL=${FMG_URL}
-FMG_USERNAME=${FMG_USERNAME}
-FMG_PASSWORD=${FMG_PASSWORD}
-FMG_ADOM=${FMG_ADOM}
-FMG_QUARANTINE_GROUP=${FMG_QUARANTINE_GROUP}
-FMG_AUTO_INSTALL=${FMG_AUTO_INSTALL}
-FMG_DEVICE_NAME=${FMG_DEVICE_NAME}
-
-FGT_URL=${FGT_URL}
-FGT_USERNAME=${FGT_USERNAME}
-FGT_PASSWORD=${FGT_PASSWORD}
-
-TLS_VERIFY=${TLS_VERIFY}
-LOG_FILE=/app/logs/quarantine-audit.log
-
-SYSLOG_HOST=${SYSLOG_HOST}
-SYSLOG_PORT=${SYSLOG_PORT}
-SYSLOG_PROTO=${SYSLOG_PROTO}
-EOF
-
+# Create with restrictive permissions BEFORE writing secrets into it.
+( umask 077; : > "$CONFIG_FILE" )
 chown root:docker "$CONFIG_FILE" 2>/dev/null || true
 chmod 640 "$CONFIG_FILE"
+
+# Values are single-quoted (see _env_quote): passwords containing $, # or spaces
+# would otherwise be mangled by docker compose's env_file parser.
+{
+    echo "# ot-fortiquarantine — generated by install.sh on $(date +%Y-%m-%d)"
+    echo
+    for _k in OT_URL OT_API_KEY "" \
+              FMG_URL FMG_API_KEY FMG_USERNAME FMG_PASSWORD FMG_ADOM FMG_QUARANTINE_GROUP \
+              FMG_AUTO_INSTALL FMG_PUSH_MODE FMG_WORKSPACE FMG_DEVICE_NAME "" \
+              FGT_URL FGT_API_KEY FGT_USERNAME FGT_PASSWORD "" \
+              PROTECTED_IPS "" \
+              WATCH_ENABLED WATCH_MODE WATCH_MIN_SEVERITY WATCH_WEBHOOK_URL "" \
+              TLS_VERIFY "" \
+              SYSLOG_HOST SYSLOG_PORT SYSLOG_PROTO; do
+        if [[ -z "$_k" ]]; then echo; continue; fi
+        echo "${_k}=$(_env_quote "${!_k}")"
+    done
+    echo "LOG_FILE='/app/logs/quarantine-audit.log'"
+} > "$CONFIG_FILE"
 _ok "Config written to $CONFIG_FILE"
 
 # ── Step 5: docker-compose.yml ────────────────────────────────────────────────
 _hdr "Step 5 — Docker Compose"
 
-cat > "$INSTALL_DIR/docker-compose.yml" <<'EOF'
+# With an offline bundle the image is loaded, not built — no 'build:' so compose never
+# tries to pull the python base image from the internet.
+if [[ -n "$OFFLINE_IMAGE" ]]; then COMPOSE_BUILD=""; else COMPOSE_BUILD="    build: ."; fi
+cat > "$INSTALL_DIR/docker-compose.yml" <<EOF
 services:
   ot-quarantine:
-    build: .
+${COMPOSE_BUILD}
     image: ot-fortiquarantine:latest
     container_name: ot-quarantine
     stdin_open: true
@@ -499,13 +874,13 @@ services:
     volumes:
       - ./logs:/app/logs
     network_mode: host
-    entrypoint: ["sh", "-c", "echo 'ot-quarantine ready.' && tail -f /dev/null"]
+    # Runs the watcher when WATCH_ENABLED=true, otherwise idles for docker-exec use.
+    command: ["--service"]
 EOF
 
-_info "Building Docker image (this may take a minute)…"
-cd "$INSTALL_DIR"
-docker compose build 2>&1 | grep -v '^#' | sed 's/^/    /' || true
-docker compose up -d
+cd "$INSTALL_DIR"   # image was built / loaded in Step 2
+# --force-recreate so a re-install picks up the new config.env.
+docker compose up -d --force-recreate
 _ok "Container started."
 
 # ── Step 6: ot-quarantine command ─────────────────────────────────────────────
@@ -514,7 +889,8 @@ _hdr "Step 6 — Installing command"
 cat > "/usr/local/bin/$CMD_NAME" <<'EOF'
 #!/usr/bin/env bash
 [ -t 0 ] && IT="-it" || IT="-i"
-exec docker exec $IT ot-quarantine python3 quarantine.py "$@"
+# OT_ACTOR records the real operator in the audit log (inside the container everyone is 'otq').
+exec docker exec $IT -e OT_ACTOR="${SUDO_USER:-${USER:-unknown}}" ot-quarantine python3 quarantine.py "$@"
 EOF
 chmod 755 "/usr/local/bin/$CMD_NAME"
 _ok "Command installed: /usr/local/bin/$CMD_NAME"
@@ -522,6 +898,7 @@ _ok "Command installed: /usr/local/bin/$CMD_NAME"
 # ── Step 7: Systemd service ───────────────────────────────────────────────────
 _hdr "Step 7 — Auto-start on reboot"
 
+DOCKER_BIN="$(command -v docker)"   # not always /usr/bin/docker
 cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=OT FortiQuarantine
@@ -533,8 +910,8 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=/usr/bin/docker compose up -d
-ExecStop=/usr/bin/docker compose down
+ExecStart=${DOCKER_BIN} compose up -d
+ExecStop=${DOCKER_BIN} compose down
 TimeoutStartSec=300
 
 [Install]
@@ -560,12 +937,12 @@ if [[ "$MODE_CHOICE" == "1" ]]; then
     case "$FM_CHOICE" in
         1)
             _info "Running full FortiManager setup…"
-            docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm \
+            docker exec ot-quarantine python3 quarantine.py --setup-fm \
                 || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm' manually."
             ;;
         2)
             _info "Creating address group only…"
-            docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fm --fm-setup=group \
+            docker exec ot-quarantine python3 quarantine.py --setup-fm --fm-setup=group \
                 || _warn "FortiManager setup failed — run 'ot-quarantine --setup-fm --fm-setup=group' manually."
             ;;
         3)
@@ -575,7 +952,7 @@ if [[ "$MODE_CHOICE" == "1" ]]; then
 else
     # FortiGate-direct mode
     _info "Creating address group on FortiGate…"
-    docker exec --env-file "$CONFIG_FILE" ot-quarantine python3 quarantine.py --setup-fw \
+    docker exec ot-quarantine python3 quarantine.py --setup-fw \
         || _warn "FortiGate setup failed — run 'ot-quarantine --setup-fw' manually."
     echo
     _warn "Next steps in FortiGate:"
@@ -599,9 +976,18 @@ echo -e "    ${BOLD}ot-quarantine --release${R}          browse quarantined devi
 echo -e "    ${BOLD}ot-quarantine --release <IP>${R}     release a specific IP"
 echo -e "    ${BOLD}ot-quarantine <FINDING_ID>${R}       quarantine by finding ID"
 echo -e "    ${BOLD}ot-quarantine --list-sites${R}       verify OT Security connection"
+if [[ "$WATCH_ENABLED" == "true" ]]; then
+    echo -e "    ${BOLD}ot-quarantine --pending${R}          quarantines waiting for approval"
+    echo -e "    ${BOLD}ot-quarantine --approve <ID>${R}     approve one  (--reject <ID> to decline)"
+    echo -e "    ${BOLD}docker logs -f ot-quarantine${R}     watch the watcher"
+fi
 echo
 echo "  Logs:    $INSTALL_DIR/logs/quarantine-audit.log"
 echo "  Config:  $CONFIG_FILE"
 echo
-_warn "Remember to place the quarantine policies at the TOP of your FortiManager policy package."
+if [[ "$MODE_CHOICE" == "1" ]]; then
+    _warn "Remember to place the quarantine policies at the TOP of your FortiManager policy package."
+else
+    _warn "Remember to place the quarantine deny policies at the TOP of the FortiGate policy list."
+fi
 echo

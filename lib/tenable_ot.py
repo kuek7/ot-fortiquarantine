@@ -7,6 +7,7 @@ import logging
 from typing import Any, Optional
 from .models import Asset, Finding
 from .http_client import post_json, HTTPError
+from .netutil import make_ssl_context
 
 log = logging.getLogger(__name__)
 
@@ -140,6 +141,13 @@ class TenableOTError(Exception):
     pass
 
 
+def _first(value: Any) -> Optional[str]:
+    """First element of a list-valued IP field (or the value itself if it is a string)."""
+    if isinstance(value, (list, tuple)):
+        return str(value[0]) if value else None
+    return str(value) if value else None
+
+
 class TenableOTClient:
     def __init__(
         self,
@@ -149,10 +157,12 @@ class TenableOTClient:
         password: str = "",
         verify_tls: bool = False,
         site_uuid: str = "",
+        ca_file: str = "",
     ):
         self.base_url = url.rstrip("/")
         self.graphql_url = f"{self.base_url}/graphql"
         self.verify = verify_tls
+        self._ctx = make_ssl_context(verify_tls, ca_file)
         self.site_uuid = site_uuid
         self._api_key: Optional[str] = None
 
@@ -186,7 +196,7 @@ class TenableOTClient:
             payload["variables"] = variables
 
         try:
-            body = post_json(self.graphql_url, payload, headers=self._headers())
+            body = post_json(self.graphql_url, payload, headers=self._headers(), context=self._ctx)
         except HTTPError as exc:
             if exc.status == 401:
                 raise TenableOTError(
@@ -229,9 +239,37 @@ class TenableOTClient:
 }""" % limit
         try:
             data = self._gql(query)
-            return data.get("policyFindings", {}).get("nodes", [])
-        except TenableOTError:
+            return (data.get("policyFindings") or {}).get("nodes") or []
+        except TenableOTError as exc:
+            log.warning("Could not list recent findings: %s", exc)
             return []
+
+    def list_findings_for_watch(self, limit: int = 100) -> list[dict]:
+        """Newest Active/Resurfaced policy findings first (for the watch service).
+
+        Unlike list_recent_findings this sorts by time only (a new HIGH finding must not be
+        pushed out of the window by older CRITICAL ones) and raises on errors, so the
+        watcher can tell "nothing new" apart from "OT Security unreachable".
+        """
+        query = """{
+  policyFindings(
+    first: %d
+    sort: [{field: lastHitTime, direction: DescNullLast}]
+    filter: {field: status, op: In, values: ["Active", "Resurfaced"]}
+  ) {
+    nodes {
+      id
+      severity
+      status
+      policyTitle
+      lastHitTime
+      srcIps
+      dstIps
+    }
+  }
+}""" % max(1, min(int(limit), 500))
+        data = self._gql(query)
+        return (data.get("policyFindings") or {}).get("nodes") or []
 
     def resolve_finding(self, finding_id: str, comment: str | None = None) -> bool:
         """Resolve a policy finding in OT Security by ID. Returns True if resolved."""
@@ -250,7 +288,7 @@ class TenableOTClient:
         return bool(data and (data.get("resolveFindings") or {}).get("totalResolved", 0) > 0)
 
     def list_active_findings_for_ip(self, ip: str) -> list[dict]:
-        """Return active/resurfaced policy findings where ip appears as source or destination."""
+        """Return active/resurfaced policy findings where ip appears as source."""
         safe_ip = ip.replace('"', "")
         query = f"""{{
   policyFindings(
@@ -263,9 +301,12 @@ class TenableOTClient:
 }}"""
         try:
             data = self._gql(query)
-            return data.get("policyFindings", {}).get("nodes", []) or []
         except TenableOTError:
             return []
+        nodes = (data.get("policyFindings") or {}).get("nodes") or []
+        # The query has no status filter — drop already-resolved findings so the
+        # operator is not offered to "resolve" something that is already closed.
+        return [n for n in nodes if n.get("status") in ("Active", "Resurfaced")]
 
     def list_sites(self) -> list[dict]:
         """Return the local ICP as a single-element list (compatible with multi-site interface)."""
@@ -343,8 +384,8 @@ class TenableOTClient:
         return Finding(
             id=raw["id"],
             finding_type="event",
-            severity=raw.get("severity", "UNKNOWN"),
-            title=raw.get("type", "Network Event"),
+            severity=raw.get("severity") or "UNKNOWN",
+            title=raw.get("type") or "Network Event",
             description="",
             first_seen="",
             last_seen="",
@@ -370,15 +411,16 @@ class TenableOTClient:
         return Finding(
             id=raw["id"],
             finding_type="policy_finding",
-            severity=raw.get("severity", "UNKNOWN"),
+            severity=raw.get("severity") or "UNKNOWN",
             title=raw.get("policyTitle") or raw.get("pluginName") or "Policy Finding",
             description=raw.get("pluginDescription") or "",
             first_seen=raw.get("firstHitTime") or "",
             last_seen=raw.get("lastHitTime") or "",
             source_asset=self._build_asset(src_assets[0] if src_assets else None),
             destination_asset=self._build_asset(dst_assets[0] if dst_assets else None),
-            source_ip=raw.get("srcIps"),
-            destination_ip=raw.get("dstIps"),
+            # srcIps / dstIps are lists; Finding.source_ip is a single address.
+            source_ip=_first(raw.get("srcIps")),
+            destination_ip=_first(raw.get("dstIps")),
             raw=raw,
         )
 
@@ -396,8 +438,8 @@ class TenableOTClient:
         return Finding(
             id=raw["id"],
             finding_type="vulnerability",
-            severity=plugin.get("severity", "UNKNOWN"),
-            title=plugin.get("name", "Vulnerability"),
+            severity=plugin.get("severity") or "UNKNOWN",
+            title=plugin.get("name") or "Vulnerability",
             description=details.get("description") or "",
             first_seen=raw.get("firstHit") or "",
             last_seen=raw.get("lastHit") or "",

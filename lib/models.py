@@ -1,5 +1,6 @@
 """Shared data models for findings and assets."""
 from __future__ import annotations
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -23,9 +24,15 @@ class Asset:
     @property
     def display_name(self) -> str:
         name = self.name or self.primary_ip or self.id
-        if self.primary_ip and self.primary_ip not in name:
+        # Exact token match: a name containing "10.0.0.10" must still show IP 10.0.0.1.
+        if self.primary_ip and self.primary_ip not in re.findall(r"\d+\.\d+\.\d+\.\d+", name):
             return f"{name} ({self.primary_ip})"
         return name
+
+    @classmethod
+    def from_ip(cls, ip: str) -> "Asset":
+        """Placeholder asset for a finding that has an IP but no asset record."""
+        return cls(id=f"ip:{ip}", name=ip, ip_addresses=[ip])
 
 
 @dataclass
@@ -50,10 +57,14 @@ class Finding:
     def candidate_assets(self) -> list[tuple[Asset, str]]:
         """Return (asset, role) pairs for quarantine candidate selection."""
         candidates = []
-        if self.source_asset:
-            candidates.append((self.source_asset, "source"))
-        if self.destination_asset:
-            candidates.append((self.destination_asset, "destination"))
+        # Fall back to the bare IP when OT Security reported an address but no asset record,
+        # so the operator is not forced to retype an IP the finding already contains.
+        src = self.source_asset or (Asset.from_ip(self.source_ip) if self.source_ip else None)
+        dst = self.destination_asset or (Asset.from_ip(self.destination_ip) if self.destination_ip else None)
+        if src:
+            candidates.append((src, "source"))
+        if dst:
+            candidates.append((dst, "destination"))
         return candidates
 
     def recommended_asset(self) -> Optional[tuple[Asset, str, str]]:
@@ -80,10 +91,11 @@ class Finding:
 
         # Prefer the asset with the lower Purdue level (closer to field devices)
         # or the source of the communication
-        src_purdue = src.purdue_level or 99
-        dst_purdue = dst.purdue_level or 99
+        # Purdue level 0 (field devices) is valid — only treat None as unknown.
+        src_purdue = src.purdue_level if src.purdue_level is not None else 99
+        dst_purdue = dst.purdue_level if dst.purdue_level is not None else 99
 
-        if src_purdue > dst_purdue:
+        if src_purdue != 99 and dst_purdue != 99 and src_purdue > dst_purdue:
             # Source is from a higher level (IT-side) talking DOWN to OT — quarantine source
             return src, "source", (
                 f"Source (Purdue {src_purdue}) is communicating into a lower "

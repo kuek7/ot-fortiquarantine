@@ -5,15 +5,22 @@ import json
 import ssl
 import urllib.request
 import urllib.error
-from typing import Any
+from typing import Any, Optional
 
-_CTX = ssl.create_default_context()
-_CTX.check_hostname = False
-_CTX.verify_mode = ssl.CERT_NONE
+from .netutil import make_ssl_context
+
+# Fallback only — every client passes its own context built from TLS_VERIFY / TLS_CA_FILE.
+_DEFAULT_CTX = make_ssl_context(verify=False)
 
 
-def post_json(url: str, body: Any, headers: dict | None = None, timeout: int = 30) -> Any:
-    """POST JSON to url, return parsed response body. Raises on HTTP errors."""
+def post_json(
+    url: str,
+    body: Any,
+    headers: dict | None = None,
+    timeout: int = 30,
+    context: Optional[ssl.SSLContext] = None,
+) -> Any:
+    """POST JSON to url, return parsed response body. Raises HTTPError on failures."""
     data = json.dumps(body).encode()
     req = urllib.request.Request(
         url, data=data,
@@ -26,7 +33,7 @@ def post_json(url: str, body: Any, headers: dict | None = None, timeout: int = 3
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, context=_CTX, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, context=context or _DEFAULT_CTX, timeout=timeout) as resp:
             raw = resp.read()
             if resp.headers.get("Content-Encoding") == "gzip" or (raw[:2] == b"\x1f\x8b"):
                 raw = gzip.decompress(raw)
@@ -36,6 +43,10 @@ def post_json(url: str, body: Any, headers: dict | None = None, timeout: int = 3
         raise HTTPError(exc.code, body_text) from exc
     except urllib.error.URLError as exc:
         raise HTTPError(0, str(exc.reason)) from exc
+    except (TimeoutError, OSError) as exc:
+        raise HTTPError(0, str(exc)) from exc
+    except json.JSONDecodeError as exc:
+        raise HTTPError(0, f"invalid JSON response: {exc}") from exc
 
 
 class HTTPError(Exception):

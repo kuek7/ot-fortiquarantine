@@ -22,9 +22,11 @@ No external dependencies — uses only Python standard library.
 """
 from __future__ import annotations
 import argparse
+import ipaddress
 import logging
 import logging.handlers
 import os
+import re
 import socket
 import sys
 from pathlib import Path
@@ -50,34 +52,36 @@ for _env_path in [_script_dir / ".env", Path(".env")]:
         _load_dotenv(_env_path)
         break
 
+from lib import actions, config, watch
 from lib.models import Asset, Finding
 from lib.tenable_ot import TenableOTClient, TenableOTError
 from lib.fortimanager import FortiManagerClient, FortiManagerError
 from lib.fortigate import FortiGateClient, FortiGateError
+from lib.netutil import parse_ipv4, validate_finding_id
 
 
-# ── Config helpers ────────────────────────────────────────────────────────────
+# ── Config helpers (thin wrappers around lib.config) ──────────────────────────
 
-def _require(key: str, label: str) -> str:
-    val = os.environ.get(key, "").strip()
-    if not val:
-        _error(f"{label} is not configured. Set {key} in .env or as an env var.")
-        sys.exit(1)
-    return val
+_get = config.get
+_bool = config.flag
+_int = config.number
+_get_mode = config.mode
 
-def _get(key: str, default: str = "") -> str:
-    return os.environ.get(key, default).strip()
+def _checked_ip(raw: str) -> str:
+    """Validate an IPv4 host and refuse protected addresses. Exits on failure."""
+    try:
+        return actions.check_ip(raw)
+    except actions.ActionError as exc:
+        _error(str(exc)); sys.exit(1)
 
-def _bool(key: str, default: bool = False) -> bool:
-    return _get(key, "true" if default else "false").lower() in ("1", "true", "yes", "on")
-
-def _get_mode() -> str:
-    """Return 'fmg' if FortiManager is configured, 'fgt' for FortiGate-direct, '' if neither."""
-    if _get("FMG_URL"):
-        return "fmg"
-    if _get("FGT_URL"):
-        return "fgt"
-    return ""
+def _actor() -> str:
+    """Who ran the command, for the audit log (OS user, or OT_ACTOR if the wrapper sets it)."""
+    import getpass
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = "unknown"
+    return _get("OT_ACTOR") or os.environ.get("SUDO_USER") or user
 
 
 # ── Terminal helpers (no rich — plain ANSI) ───────────────────────────────────
@@ -93,14 +97,20 @@ _CYN   = "\033[36m"
 def _c(text: str, *codes: str) -> str:
     return "".join(codes) + text + _RESET
 
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+def _vlen(text: str) -> int:
+    """Visible length — ignores ANSI colour codes so boxes line up."""
+    return len(_ANSI_RE.sub("", text))
+
 def _box(title: str, lines: list[str], color: str = _CYN) -> None:
-    width = max(len(title), max((len(l) for l in lines), default=0)) + 4
+    width = max(_vlen(title), max((_vlen(l) for l in lines), default=0)) + 4
     border = color + "─" * width + _RESET
     print(f"\n{color}┌{border}┐{_RESET}")
-    print(f"{color}│{_RESET} {_BOLD}{title}{_RESET}{' ' * (width - len(title) - 1)}{color}│{_RESET}")
+    print(f"{color}│{_RESET} {_BOLD}{title}{_RESET}{' ' * (width - _vlen(title) - 1)}{color}│{_RESET}")
     print(f"{color}├{border}┤{_RESET}")
     for line in lines:
-        pad = " " * (width - len(line) - 1)
+        pad = " " * (width - _vlen(line) - 1)
         print(f"{color}│{_RESET} {line}{pad}{color}│{_RESET}")
     print(f"{color}└{border}┘{_RESET}\n")
 
@@ -138,6 +148,15 @@ def _choose(prompt: str, options: list[tuple[str, str]], default: int = 0) -> in
             pass
         print(f"  Enter a number between 1 and {len(options)}.")
 
+def _ask(msg: str) -> str:
+    """Optional follow-up question: EOF / Ctrl-C means 'no' instead of a traceback or exit,
+    so the caller's exit status (e.g. 2 = push not confirmed) is preserved."""
+    try:
+        return input(msg).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+
 def _confirm(msg: str) -> bool:
     val = _prompt(f"{_BOLD}{_RED}{msg}{_RESET} [y/N]").lower()
     return val in ("y", "yes")
@@ -152,13 +171,16 @@ def _setup_logging(log_file: str, verbose: bool) -> None:
         h.setLevel(logging.DEBUG)
         handlers.append(h)
     if log_file:
-        fh = logging.FileHandler(log_file, encoding="utf-8")
-        fh.setLevel(logging.INFO)
-        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s — %(message)s"))
-        handlers.append(fh)
+        try:
+            fh = logging.FileHandler(log_file, encoding="utf-8")
+            fh.setLevel(logging.INFO)
+            fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s — %(message)s"))
+            handlers.append(fh)
+        except OSError as exc:
+            print(f"  Warning: cannot write audit log {log_file}: {exc}", file=sys.stderr)
     syslog_host = _get("SYSLOG_HOST")
     if syslog_host:
-        syslog_port  = int(_get("SYSLOG_PORT", "514"))
+        syslog_port  = _int("SYSLOG_PORT", 514)
         syslog_proto = _get("SYSLOG_PROTO", "udp").lower()
         socktype = socket.SOCK_STREAM if syslog_proto == "tcp" else socket.SOCK_DGRAM
         try:
@@ -207,7 +229,8 @@ def _show_finding(finding: Finding) -> None:
         print(f"  {'─'*12} {'─'*30} {'─'*18} {'─'*8} {'─'*12}")
         for asset, role in finding.candidate_assets():
             print(f"  {role.capitalize():<12} {asset.name:<30} {(asset.primary_ip or '—'):<18} "
-                  f"{str(asset.purdue_level or '—'):<8} {asset.criticality or '—'}")
+                  f"{str(asset.purdue_level if asset.purdue_level is not None else '—'):<8} "
+                  f"{asset.criticality or '—'}")
         print()
 
 def _show_recommendation(asset: Asset, role: str, reasoning: str) -> None:
@@ -243,7 +266,7 @@ def cmd_setup_fm(args) -> None:
     """Create quarantine group + deny policies in FortiManager (FMG mode)."""
     group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
     print(f"\nConfiguring FortiManager for quarantine group {_c(group_name, _BOLD)}…\n")
-    with _build_fmg_client() as fmg:
+    with _build_fmg_client() as fmg, fmg.workspace(_get("FMG_WORKSPACE", "auto")):
         existing = fmg.get_address_group(group_name)
         if existing:
             print(f"  {_c('✓', _GRN)} Address group {group_name!r} already exists.")
@@ -307,7 +330,7 @@ def cmd_create_group(args) -> None:
     if mode == "fmg":
         group_name = _get("FMG_QUARANTINE_GROUP", "OT-Quarantine")
         print(f"Creating address group {group_name!r} in FortiManager…")
-        with _build_fmg_client() as fmg:
+        with _build_fmg_client() as fmg, fmg.workspace(_get("FMG_WORKSPACE", "auto")):
             existing = fmg.get_address_group(group_name)
             if existing:
                 print(f"Group {group_name!r} already exists — nothing to do.")
@@ -330,7 +353,7 @@ def cmd_sync_from_fgt(args) -> None:
     print("\nSyncing FortiGate config → FortiManager…\n")
 
     fgt = _build_fgt_client()
-    with _build_fmg_client() as fmg:
+    with _build_fmg_client() as fmg, fmg.workspace(_get("FMG_WORKSPACE", "auto")):
 
         # ── 1. Address objects ────────────────────────────────────────────────
         print("  [1/3] Address objects…")
@@ -464,13 +487,14 @@ def cmd_events(args) -> None:
         print("No recent findings. Try  ot-quarantine <FINDING_ID>  with a known ID.")
         sys.exit(0)
 
-    _SEV_SHORT = {"CRITICAL": _c("CRIT", _BOLD, _RED), "HIGH": _c("HIGH", _RED),
-                  "MEDIUM": _c("MED ", _YLW), "LOW": _c("LOW ", _CYN), "INFO": _c("INFO", _DIM)}
+    # Pad before colouring: f-string width counts the invisible ANSI codes.
+    _SEV_SHORT = {"CRITICAL": _c("CRIT   ", _BOLD, _RED), "HIGH": _c("HIGH   ", _RED),
+                  "MEDIUM": _c("MED    ", _YLW), "LOW": _c("LOW    ", _CYN), "INFO": _c("INFO   ", _DIM)}
 
     print(f"\n  {'#':<4} {'Sev':<8} {'Status':<12} {'Title':<40} {'Source':<18} {'Last seen'}")
     print(f"  {'─'*4} {'─'*7} {'─'*11} {'─'*40} {'─'*18} {'─'*19}")
     for i, f in enumerate(findings, 1):
-        sev    = _SEV_SHORT.get(str(f.get("severity","")).upper(), "     ")
+        sev    = _SEV_SHORT.get(str(f.get("severity","")).upper(), " " * 7)
         status = str(f.get("status") or "")[:11]
         title  = str(f.get("policyTitle") or "—")[:39]
         srcs   = f.get("srcIps") or []
@@ -516,24 +540,15 @@ def _cmd_release_fmg(ip, group_name) -> None:
     if not ip:
         print(f"\nFetching quarantine group {_c(group_name, _BOLD)}…")
         with _build_fmg_client() as fmg:
-            members = fmg.list_quarantine_members(group_name)
-            if not members:
+            enriched = fmg.quarantine_members_with_ips(group_name)
+            if not enriched:
                 print(f"\n{_c('i', _YLW)} No devices currently in {group_name!r}.")
                 return
 
-            enriched: list[tuple[str, str]] = []
-            for name in members:
-                try:
-                    addr = fmg._rpc("get", fmg._obj_path(f"firewall/address/{name}"))
-                    subnet = addr.get("subnet", "—") if isinstance(addr, dict) else "—"
-                except Exception:
-                    subnet = "—"
-                enriched.append((name, subnet))
-
-            print(f"\n  {'#':<4} {'Object name':<35} {'Subnet'}")
+            print(f"\n  {'#':<4} {'Object name':<35} {'IP'}")
             print(f"  {'─'*4} {'─'*35} {'─'*20}")
-            for i, (name, subnet) in enumerate(enriched, 1):
-                print(f"  [{i:<2}] {name:<35} {subnet}")
+            for i, (name, host_ip) in enumerate(enriched, 1):
+                print(f"  [{i:<2}] {name:<35} {host_ip or '— (not a /32 host)'}")
             print()
 
             while True:
@@ -543,42 +558,40 @@ def _cmd_release_fmg(ip, group_name) -> None:
                 try:
                     idx = int(raw) - 1
                     if 0 <= idx < len(enriched):
-                        chosen_name, chosen_subnet = enriched[idx]
-                        if isinstance(chosen_subnet, list):
-                            ip = chosen_subnet[0]
-                        elif isinstance(chosen_subnet, str) and "/" in chosen_subnet:
-                            ip = chosen_subnet.split("/")[0]
-                        else:
-                            ip = chosen_subnet
-                        if ip in ("—", "", None):
+                        ip = enriched[idx][1]
+                        if not ip:
                             ip = _prompt("Could not auto-detect IP. Enter IP address")
                         break
                 except ValueError:
                     pass
                 print(f"  Enter a number 1-{len(enriched)} or q.")
 
+    _run_release(ip, group_name)
+
+
+def _run_release(ip: str, group_name: str) -> None:
+    try:
+        ip = parse_ipv4(ip)
+    except ValueError as exc:
+        _error(str(exc)); sys.exit(1)
     print(f"\nReleasing {_c(ip, _BOLD, _YLW)} from group {_c(group_name, _BOLD)}…")
-    if not _confirm(f"Remove {ip} from {group_name} and reinstall policy?"):
+    if not _confirm(f"Remove {ip} from {group_name} and push the change?"):
         print("Aborted."); sys.exit(0)
-    with _build_fmg_client() as fmg:
-        result = fmg.remove_from_quarantine_group(ip, group_name)
-        if result["status"] == "not_member":
-            print(f"\n{_c('i', _YLW)} {ip} is not in {group_name!r} — nothing to do.")
-            sys.exit(0)
-        print(f"  Removed: {result['objects']}")
-        logging.getLogger(__name__).info(
-            "RELEASE: ip=%s group=%s result=%s objects=%s",
-            ip, group_name, result["status"], result.get("objects", []),
-        )
-        _do_auto_install(fmg)
-    _box("Released", [f"IP address : {_c(ip, _BOLD)}", f"Group      : {group_name}",
-                      f"FortiManager: {_get('FMG_URL')}"], _YLW)
+    try:
+        out = actions.release(ip, notify=_progress, actor=_actor())
+    except actions.ActionError as exc:
+        _error(str(exc)); sys.exit(1)
+    out = _report(out)
+    if not out.changed:
+        return
     _offer_resolve_findings_for_ip(ip)
+    if not out.enforced:
+        sys.exit(2)
 
 
 def _cmd_release_fgt(ip, group_name) -> None:
-    fgt = _build_fgt_client()
     if not ip:
+        fgt = _build_fgt_client()
         print(f"\nFetching quarantine group {_c(group_name, _BOLD)} from FortiGate…")
         members = fgt.list_addrgrp_members(group_name)
         if not members:
@@ -606,25 +619,7 @@ def _cmd_release_fgt(ip, group_name) -> None:
                 pass
             print(f"  Enter a number 1-{len(members)} or q.")
 
-    print(f"\nReleasing {_c(ip, _BOLD, _YLW)} from group {_c(group_name, _BOLD)}…")
-    if not _confirm(f"Remove {ip} from {group_name}?"):
-        print("Aborted."); sys.exit(0)
-    try:
-        result = fgt.remove_from_addrgrp(ip, group_name)
-    except FortiGateError as exc:
-        _error(str(exc)); sys.exit(1)
-    if result["status"] == "not_member":
-        print(f"\n{_c('i', _YLW)} {ip} is not in {group_name!r} — nothing to do.")
-        sys.exit(0)
-    logging.getLogger(__name__).info(
-        "RELEASE: ip=%s group=%s result=%s objects=%s",
-        ip, group_name, result["status"], result.get("objects", []),
-    )
-    _box("Released", [
-        f"IP address : {_c(ip, _BOLD)}",
-        f"Group      : {group_name}",
-        f"FortiGate  : {_get('FGT_URL')}",
-    ], _YLW)
+    _run_release(ip, group_name)
 
 
 def cmd_quarantine(args) -> None:
@@ -634,6 +629,10 @@ def cmd_quarantine(args) -> None:
         finding_id = cmd_events(args)
         if not finding_id:
             print("Aborted."); sys.exit(0)
+    try:
+        finding_id = validate_finding_id(finding_id)
+    except ValueError as exc:
+        _error(str(exc)); sys.exit(1)
 
     # ── 1. Fetch finding ──────────────────────────────────────────────────────
     print(f"\nLooking up finding {_c(finding_id, _BOLD, _CYN)}…")
@@ -668,7 +667,8 @@ def cmd_quarantine(args) -> None:
             label = f"{role.capitalize()}: {asset.display_name}"
             if asset.criticality:
                 label += f"  [{asset.criticality}]"
-            is_rec = rec and asset.id == rec[0].id
+            # Match on role, not asset id: placeholder/unknown assets may share an id.
+            is_rec = bool(rec) and role == rec[1]
             if is_rec:
                 rec_idx = i
             options.append((label, "← recommended" if is_rec else ""))
@@ -684,15 +684,25 @@ def cmd_quarantine(args) -> None:
         else:
             quarantine_asset = candidates[idx][0]
 
-    # ── 6. Choose IP if multiple ──────────────────────────────────────────────
-    if len(quarantine_asset.ip_addresses) > 1:
-        opts = [(ip, "") for ip in quarantine_asset.ip_addresses]
+    # ── 6. Choose IP if multiple (IPv4 hosts only) ────────────────────────────
+    usable = []
+    for raw_ip in quarantine_asset.ip_addresses:
+        try:
+            usable.append(parse_ipv4(raw_ip))
+        except ValueError:
+            continue
+    if len(usable) > 1:
+        opts = [(u, "") for u in usable]
         idx = _choose(f"Select IP for {quarantine_asset.name}:", opts)
-        ip = quarantine_asset.ip_addresses[idx]
+        ip = usable[idx]
+    elif usable:
+        ip = usable[0]
     elif quarantine_asset.ip_addresses:
-        ip = quarantine_asset.ip_addresses[0]
+        _error(f"Asset {quarantine_asset.name!r} has no usable IPv4 address "
+               f"({', '.join(quarantine_asset.ip_addresses)})."); sys.exit(1)
     else:
         _error(f"Asset {quarantine_asset.name!r} has no IP address."); sys.exit(1)
+    ip = _checked_ip(ip)
 
     # ── 7. Validate mode ──────────────────────────────────────────────────────
     mode = _get_mode()
@@ -717,86 +727,69 @@ def cmd_quarantine(args) -> None:
         print("Aborted."); sys.exit(0)
 
     # ── 9. Apply ──────────────────────────────────────────────────────────────
-    if mode == "fmg":
-        _quarantine_via_fmg(ip, quarantine_asset.name, group_name, finding_id)
+    _run_quarantine(ip, quarantine_asset.name, finding_id)
+
+
+def _progress(msg: str) -> None:
+    print(f"  {_c('⏳', _YLW)} {msg}", flush=True)
+
+
+def _report(out: "actions.Outcome", interactive: bool = True) -> "actions.Outcome":
+    """Print an Outcome honestly. If a push was held because of other pending changes,
+    let an interactive operator decide whether to push anyway."""
+    group = config.group_name()
+    verb = "Quarantine" if out.action == "QUARANTINE" else "Release"
+    if not out.changed:
+        what = "already in" if out.status == "already_member" else "not in"
+        print(f"\n{_c('ℹ', _YLW)} {out.ip} is {what} group {group!r} — no change needed.")
+        return out
+
+    if out.push == "held":
+        print(f"\n  {_c('⚠', _YLW)}  {out.detail}")
+        if interactive and _confirm("Push anyway, including those other changes?"):
+            try:
+                out = actions.push_now(out.action, out.ip, notify=_progress, actor=_actor())
+            except actions.ActionError as exc:
+                _error(str(exc))
+
+    target = out.backend or "Firewall"
+    lines = [f"IP address  : {_c(out.ip, _BOLD)}", f"Group       : {_c(group, _BOLD)}",
+             f"Backend     : {target}" + (f" → {out.device}" if out.device else "")]
+    if out.enforced:
+        if out.push == "direct" and out.backend == "FortiManager":
+            lines.append("Push        : only the quarantine objects, directly to the FortiGate")
+        elif out.detail:
+            lines.append(f"Push        : {out.detail}")
+        _box(f"{verb} Applied", lines, _GRN if out.action == "QUARANTINE" else _YLW)
     else:
-        _quarantine_via_fgt(ip, quarantine_asset.name, group_name, finding_id)
+        lines.append(f"Status      : {out.detail or 'not confirmed on the firewall'}")
+        _box(f"{verb} staged — NOT yet active on the firewall", lines, _RED)
+    return out
 
 
-def _do_auto_install(fmg) -> None:
-    """Push full device config to the managed FortiGate. No-op if FMG_AUTO_INSTALL=false."""
-    if not _bool("FMG_AUTO_INSTALL", default=True):
-        print(f"  {_c('→', _DIM)} Auto-install is off — push from FortiManager when ready.")
-        return
-    device = fmg._get_device_name()
-    label = device or "managed FortiGate"
-    print(f"  {_c('⏳', _YLW)} Triggering config push to {label}…", flush=True)
-    # Quick 10-second check — if the task completes fast, show it; otherwise report queued.
-    state = fmg.install_device_and_wait(device_name=device, timeout=10)
-    if state in ("done", "warning", "verify_mismatch"):
-        _ok(f"Config pushed to {label}.")
-    else:
-        print(f"  {_c('→', _GRN)} Config queued — FortiManager will push to {label} in background.")
-
-
-def _quarantine_via_fmg(ip: str, asset_name: str, group_name: str, finding_id: str) -> None:
-    print("Connecting to FortiManager…")
+def _run_quarantine(ip: str, asset_name: str, finding_id: str) -> None:
+    print(f"Applying quarantine via {'FortiManager' if _get_mode() == 'fmg' else 'FortiGate'}…")
     try:
-        with _build_fmg_client() as fmg:
-            result = fmg.add_to_quarantine_group(ip, group_name, asset_name)
-            logging.getLogger(__name__).info(
-                "QUARANTINE: finding=%s ip=%s asset=%s group=%s result=%s",
-                finding_id, ip, asset_name, group_name, result["status"],
-            )
-            if result["status"] == "already_member":
-                print(f"\n{_c('ℹ', _YLW)} {ip} is already in group {group_name!r} — no change needed.")
-                return
-            _box("Quarantine Applied", [
-                f"IP address  : {_c(ip, _BOLD)}",
-                f"Group       : {_c(group_name, _BOLD)}",
-                f"FortiManager: {_get('FMG_URL')}",
-            ], _GRN)
-            _do_auto_install(fmg)
-    except FortiManagerError as exc:
-        _error(str(exc))
-        sys.exit(1)
-
-    _offer_resolve_finding(finding_id)
-
-
-def _quarantine_via_fgt(ip: str, asset_name: str, group_name: str, finding_id: str) -> None:
-    print("Connecting to FortiGate…")
-    fgt = _build_fgt_client()
-    try:
-        result = fgt.add_to_addrgrp(ip, group_name, asset_name)
-    except FortiGateError as exc:
+        out = actions.quarantine(ip, asset_name, finding_id, notify=_progress, actor=_actor())
+    except actions.ActionError as exc:
         _error(str(exc)); sys.exit(1)
-
-    logging.getLogger(__name__).info(
-        "QUARANTINE: finding=%s ip=%s asset=%s group=%s result=%s",
-        finding_id, ip, asset_name, group_name, result["status"],
-    )
-    if result["status"] == "already_member":
-        print(f"\n{_c('ℹ', _YLW)} {ip} is already in group {group_name!r} — no change needed.")
+    out = _report(out)
+    if not out.changed:
         return
-    _box("Quarantine Applied", [
-        f"IP address : {_c(ip, _BOLD)}",
-        f"Group      : {_c(group_name, _BOLD)}",
-        f"FortiGate  : {_get('FGT_URL')}",
-    ], _GRN)
-
     _offer_resolve_finding(finding_id)
+    if not out.enforced:
+        sys.exit(2)
 
 
 def _offer_resolve_finding(finding_id: str, comment: str | None = None) -> None:
     if not finding_id:
         return
     print()
-    ans = input("  Resolve this finding in Tenable OT Security? [y/N] ").strip().lower()
+    ans = _ask("  Resolve this finding in Tenable OT Security? [y/N] ").lower()
     if ans not in ("y", "yes"):
         return
     if comment is None:
-        comment = input("  Comment (optional, press Enter to skip): ").strip() or None
+        comment = _ask("  Comment (optional, press Enter to skip): ") or None
     try:
         ot = _build_ot_client()
         ok = ot.resolve_finding(finding_id, comment=comment)
@@ -821,10 +814,10 @@ def _offer_resolve_findings_for_ip(ip: str) -> None:
     for f in findings[:5]:
         print(f"    • {f.get('policyTitle','?')}  [{f.get('id','')}]")
     print()
-    ans = input("  Resolve these findings in Tenable OT Security? [y/N] ").strip().lower()
+    ans = _ask("  Resolve these findings in Tenable OT Security? [y/N] ").lower()
     if ans not in ("y", "yes"):
         return
-    comment = input("  Comment (optional, press Enter to skip): ").strip() or None
+    comment = _ask("  Comment (optional, press Enter to skip): ") or None
     resolved = 0
     for f in findings:
         try:
@@ -838,39 +831,157 @@ def _offer_resolve_findings_for_ip(ip: str) -> None:
         print(f"  {_c('!', _YLW)} No findings could be resolved.")
 
 
+# ── Watch mode & approvals ────────────────────────────────────────────────────
+
+def _store() -> "watch.StateStore":
+    return watch.StateStore(watch.state_path())
+
+
+def cmd_watch(args, service: bool = False) -> None:
+    """Run the watcher in the foreground (--watch) or as the container service (--service)."""
+    import threading
+    stop = threading.Event()
+    watch.install_signal_handlers(stop)
+    # A long-running service also logs to stderr so `docker logs ot-quarantine` shows activity.
+    logging.disable(logging.NOTSET)
+    root = logging.getLogger()
+    if not any(type(h) is logging.StreamHandler for h in root.handlers):
+        sh = logging.StreamHandler()
+        sh.setLevel(logging.INFO)
+        sh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        root.addHandler(sh)
+        root.setLevel(min(root.level or logging.INFO, logging.INFO))
+    if service and not _bool("WATCH_ENABLED"):
+        print("ot-quarantine ready (watch mode disabled — set WATCH_ENABLED=true to enable).", flush=True)
+        stop.wait()             # idle until docker stop; operators use docker exec
+        return
+    settings = watch.Settings.from_env()
+    if not _get_mode():
+        _error("No quarantine backend configured. Set FMG_URL or FGT_URL."); sys.exit(1)
+    print(f"Watching Tenable OT Security every {settings.interval}s "
+          f"(mode={settings.mode}, min severity={settings.min_severity}, state={watch.state_path()})",
+          flush=True)
+
+    def _show(summary: dict) -> None:
+        if args.once or args.verbose or summary.get("new") or summary.get("baseline") is not None:
+            print("  " + "  ".join(f"{k}={v}" for k, v in summary.items()), flush=True)
+
+    try:
+        watch.Watcher(settings, _store()).run(stop, once=args.once, on_cycle=_show)
+    except Exception as exc:
+        _error(str(exc)); sys.exit(1)
+
+
+def cmd_pending(args) -> None:
+    items = watch.list_pending(_store(), include_decided=args.all)
+    if not items:
+        print("No pending quarantine approvals." if not args.all else "No entries.")
+        return
+    import datetime as _dt
+    print(f"\n  {'ID':<8} {'Status':<10} {'Severity':<9} {'IP':<16} {'Asset':<24} {'Policy':<34} {'Created'}")
+    print(f"  {'─'*8} {'─'*10} {'─'*9} {'─'*16} {'─'*24} {'─'*34} {'─'*16}")
+    for p in items:
+        created = _dt.datetime.fromtimestamp(p.get("created", 0)).strftime("%Y-%m-%d %H:%M")
+        print(f"  {p['id']:<8} {p.get('status',''):<10} {str(p.get('severity') or ''):<9} {p['ip']:<16} "
+              f"{str(p.get('asset') or '')[:23]:<24} {str(p.get('policy') or '')[:33]:<34} {created}")
+        if p.get("note"):
+            print(f"  {'':<8} {_c('note: ' + p['note'], _DIM)}")
+    print(f"\n  Approve: ot-quarantine --approve <ID>     Reject: ot-quarantine --reject <ID> [--reason TEXT]\n")
+
+
+def cmd_approve(args) -> None:
+    store = _store()
+    try:
+        p = watch.get_pending(store, args.approve)
+    except watch.ApprovalError as exc:
+        _error(str(exc)); sys.exit(1)
+    _box(f"Approve quarantine {p['id']}", [
+        f"Asset    : {_c(str(p.get('asset')), _BOLD)}  ({p.get('role')})",
+        f"IP       : {_c(p['ip'], _BOLD, _RED)}",
+        f"Finding  : {p.get('policy')}  [{p.get('severity')}]",
+        f"Why      : {p.get('reasoning', '')}",
+    ] + ([f"Note     : {p['note']}"] if p.get("note") else []), _YLW)
+    if not args.yes and not _confirm(f"Quarantine {p['ip']} now?"):
+        print("Aborted — still pending."); sys.exit(0)
+    try:
+        out = watch.approve(store, p["id"], _actor(), notify_progress=_progress)
+    except (watch.ApprovalError, actions.ActionError) as exc:
+        _error(str(exc)); sys.exit(1)
+    out = _report(out, interactive=not args.yes)
+    if out.changed and not out.enforced:
+        sys.exit(2)
+
+
+def cmd_reject(args) -> None:
+    try:
+        p = watch.reject(_store(), args.reject, _actor(), args.reason or "")
+    except watch.ApprovalError as exc:
+        _error(str(exc)); sys.exit(1)
+    _ok(f"Rejected {p['id']} — {p['ip']} will not be quarantined for this finding.")
+
+
+# ── API account provisioning (used by the installer) ──────────────────────────
+
+def cmd_provision(args) -> None:
+    """Create the least-privilege API user. Reads key=value lines from stdin:
+    url, username, password, adom (fmg), vdom (fgt), user, trusted_host (optional).
+    Writes OTQ_* key=value lines to stdout; progress and errors go to stderr.
+    The admin password is used for this one login only and never written anywhere."""
+    from lib import provision
+    params = {}
+    for raw in sys.stdin.read().lstrip("﻿").splitlines():   # BOM: e.g. piped from PowerShell
+        key, sep, val = raw.partition("=")
+        if sep:
+            params[key.strip()] = val.rstrip("\r")
+    url = params.get("url", "").rstrip("/")
+    user = params.get("user") or provision.DEFAULT_USER
+
+    def fail(msg: str) -> None:
+        print(f"OTQ_ERROR={msg.splitlines()[0] if msg else 'unknown error'}")
+        print(f"Error: {msg}", file=sys.stderr)
+        sys.exit(1)
+
+    if not (url and params.get("username") and params.get("password")):
+        fail("url, username and password are required on stdin")
+    try:
+        trusted = params.get("trusted_host") or provision.local_ip_towards(url)
+        trusted = str(ipaddress.IPv4Address(trusted.strip()))
+    except (OSError, ValueError, provision.ProvisionError) as exc:
+        fail(f"could not determine this host's IP towards {url}: {exc}")
+    tls = {"verify_tls": _bool("TLS_VERIFY"), "ca_file": _get("TLS_CA_FILE")}
+    try:
+        if args.provision == "fmg":
+            with FortiManagerClient(url, params["username"], params["password"],
+                                    adom=params.get("adom") or "root", **tls) as fmg:
+                res = provision.provision_fmg(fmg, trusted, user=user)
+        else:
+            fgt = FortiGateClient(url, params["username"], params["password"], **tls)
+            res = provision.provision_fgt(fgt, trusted, user=user, vdom=params.get("vdom") or "root")
+    except (FortiManagerError, FortiGateError, provision.ProvisionError) as exc:
+        fail(str(exc))
+    for line in res.as_lines():
+        print(line)
+
+
 # ── Client factories ──────────────────────────────────────────────────────────
 
-def _build_ot_client() -> TenableOTClient:
-    url = _require("OT_URL", "OT Security URL")
-    api_key = _get("OT_API_KEY")
-    username = _get("OT_USERNAME")
-    password = _get("OT_PASSWORD")
-    site_uuid = _get("OT_SITE_UUID")
+def _build(factory):
     try:
-        return TenableOTClient(url=url, api_key=api_key, username=username, password=password, site_uuid=site_uuid)
-    except TenableOTError as exc:
+        return factory()
+    except config.ConfigError as exc:
         _error(str(exc)); sys.exit(1)
+
+
+def _build_ot_client() -> TenableOTClient:
+    return _build(config.build_ot)
 
 
 def _build_fmg_client() -> FortiManagerClient:
-    url = _require("FMG_URL", "FortiManager URL")
-    username = _require("FMG_USERNAME", "FortiManager username")
-    password = _require("FMG_PASSWORD", "FortiManager password")
-    adom = _get("FMG_ADOM", "root")
-    try:
-        return FortiManagerClient(url=url, username=username, password=password, adom=adom)
-    except FortiManagerError as exc:
-        _error(str(exc)); sys.exit(1)
+    return _build(config.build_fmg)
 
 
 def _build_fgt_client() -> FortiGateClient:
-    url = _require("FGT_URL", "FortiGate URL")
-    username = _require("FGT_USERNAME", "FortiGate username")
-    password = _require("FGT_PASSWORD", "FortiGate password")
-    try:
-        return FortiGateClient(url=url, username=username, password=password)
-    except FortiGateError as exc:
-        _error(str(exc)); sys.exit(1)
+    return _build(config.build_fgt)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -885,6 +996,9 @@ def main() -> None:
             "  ot-quarantine --release [IP]     # remove IP from quarantine\n"
             "  ot-quarantine --setup-fm         # (FMG mode) create group + policies\n"
             "  ot-quarantine --setup-fw         # (FGT mode) create address group\n"
+            "  ot-quarantine --pending          # quarantines waiting for approval (watch mode)\n"
+            "  ot-quarantine --approve <ID>     # approve one; --reject <ID> to decline\n"
+            "  ot-quarantine --watch [--once]   # run the watcher in the foreground\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -908,8 +1022,26 @@ def main() -> None:
                         help="(FortiGate mode) Create quarantine address group on the firewall")
     parser.add_argument("--sync-from-fgt", action="store_true",
                         help="(FMG mode) Import FortiGate address objects, groups, and policies into FortiManager")
+    parser.add_argument("--watch", action="store_true",
+                        help="Poll OT Security and quarantine/queue findings per WATCH_* settings")
+    parser.add_argument("--once", action="store_true",
+                        help="With --watch: run a single polling cycle and exit")
+    parser.add_argument("--service", action="store_true",
+                        help="Container entrypoint: run the watcher if WATCH_ENABLED=true, else idle")
+    parser.add_argument("--pending", action="store_true",
+                        help="List quarantines waiting for approval")
+    parser.add_argument("--all", action="store_true",
+                        help="With --pending: include approved/rejected/expired entries")
+    parser.add_argument("--approve", metavar="ID", help="Approve a pending quarantine")
+    parser.add_argument("--reject", metavar="ID", help="Reject a pending quarantine")
+    parser.add_argument("--reason", metavar="TEXT", help="With --reject: reason for the audit log")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="With --approve: do not ask for confirmation")
+    parser.add_argument("--provision", choices=["fmg", "fgt"], help=argparse.SUPPRESS)
     parser.add_argument("--config", metavar="FILE",
                         help="Path to .env config file (default: .env in script directory)")
+    from lib import __version__
+    parser.add_argument("--version", action="version", version=f"ot-fortiquarantine {__version__}")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Enable debug logging to stderr")
 
@@ -920,7 +1052,19 @@ def main() -> None:
 
     _setup_logging(_get("LOG_FILE"), args.verbose)
 
-    if args.list_sites:
+    if args.provision:
+        cmd_provision(args)
+    elif args.service:
+        cmd_watch(args, service=True)
+    elif args.watch:
+        cmd_watch(args)
+    elif args.pending:
+        cmd_pending(args)
+    elif args.approve:
+        cmd_approve(args)
+    elif args.reject:
+        cmd_reject(args)
+    elif args.list_sites:
         cmd_list_sites(args)
     elif args.setup_fm:
         cmd_setup_fm(args)

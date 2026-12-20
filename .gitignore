@@ -9,9 +9,13 @@ __pycache__/
 .venv/
 .venv-uv/
 
-# logs
+# logs / runtime state
 *.log
 logs/
+watch-state.json*
+
+# build output (bash build_installer.sh [--offline])
+dist/
 
 # scratch / debug scripts (not part of the tool)
 fix_scope.py
