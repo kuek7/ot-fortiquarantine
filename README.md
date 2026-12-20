@@ -280,6 +280,60 @@ config.example.env       all settings, documented
 
 ---
 
+## What it changes and produces
+
+- **FortiManager / FortiGate:** one `/32` address object per quarantined IP (prefix `OT-Q-`), its
+  membership in the quarantine group, and — via `--setup-fm` — the group, the policy block
+  `<group>-Rules` and its position at the top of the chosen packages. Installs are started from
+  FortiManager (or, with `FMG_PUSH_MODE=direct`, only the object + group go to the FortiGate API).
+- **Tenable OT Security:** reads findings, events and assets; optionally resolves a finding (asks
+  first); `--setup-ot-syslog` creates two syslog servers. Policies are never changed by the tool.
+- **Local:** audit log (`logs/quarantine-audit.log`), approval state (`logs/watch-state.json`),
+  `config.env`, and the syslog TLS certificate in `certs/`.
+- **Console output:** the result of every action, stating whether it is active on each firewall.
+- **Exit codes:** `0` done, `1` error, `2` changed in FortiManager but not (yet) active on the firewall.
+
+---
+
+## Network connections
+
+Everything the tool and the installer connect to — nothing else, no telemetry:
+
+| From | To | Why | When |
+|---|---|---|---|
+| tool | Tenable OT Security `OT_URL` (HTTPS, GraphQL) | read findings/events/assets, resolve findings, create syslog servers | always |
+| tool | FortiManager `FMG_URL` (HTTPS, JSON-RPC) | address objects, group, policy block, installs | FortiManager mode |
+| tool | FortiGate `FGT_URL` (HTTPS, REST) | address objects + group | FortiGate-direct mode or `FMG_PUSH_MODE=direct` |
+| Tenable OT | tool, TCP `OT_SYSLOG_*_PORT` (TLS by default) | policy events (syslog trigger) | `OT_SYSLOG_ENABLED=true` |
+| tool | `WATCH_WEBHOOK_URL` (HTTPS) | approval / auto-quarantine notifications (asset, IP, policy, finding ID) | only if set |
+| tool | `SMTP_HOST` | the same notifications by e-mail | only if set |
+| tool | `SYSLOG_HOST` | audit events to your SIEM | only if set |
+| installer | FortiManager over SSH (admin login, once) | generate the API user's key | only when it creates the API user |
+| installer | download.docker.com, Docker Hub (`python:3.12-slim`), Debian mirrors | install Docker, build the image | online install only — the offline bundle needs none |
+| installer | github.com/dkunzli-cyber/ot-fortiquarantine | fetch the source when not run from a checkout | `curl … \| bash` install only |
+
+---
+
+## Known limitations
+
+- **FortiManager install pushes everything pending** for a device. The pending-change guard holds
+  such pushes; `FMG_PUSH_MODE=direct` avoids it but supports one FortiGate only.
+- **Policy blocks need FortiManager 7.0+**; on older versions create the two deny rules in each
+  package yourself — the tool finds them the same way. API keys need FortiManager 7.2.2+ (otherwise admin login).
+- **Workflow mode** (FortiManager approval sessions) is not supported; workspace mode is.
+- **IPv4 only.** Assets without an IPv4 address cannot be quarantined.
+- **Quarantine blocks all traffic of the host** through the firewalls that carry the rules — traffic
+  that does not cross those firewalls (same subnet / switch) is not affected.
+- **Automatic quarantine of OT assets can stop a process.** Use the approval port/mode first,
+  list safety-critical systems in `PROTECTED_IPS`, keep `WATCH_NEVER_AUTO_CRITICALITY` and the rate limit.
+- **TLS verification of the management APIs is off by default** (self-signed certificates are
+  common in OT labs). Enable `TLS_VERIFY=true` with `TLS_CA_FILE` in production.
+- The syslog trigger needs Tenable OT Security with syslog actions (tested with 4.8) and CEF output.
+- Tested in a lab with Tenable OT Security 4.8, FortiManager 8.0 and a FortiGate Rugged 70F —
+  not a certification for your environment. Test before production use.
+
+---
+
 ## Security notes
 
 - Prefer dedicated API users (`FMG_API_KEY`, `FGT_API_KEY`) with only the rights the tool needs;
@@ -294,4 +348,4 @@ config.example.env       all settings, documented
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
