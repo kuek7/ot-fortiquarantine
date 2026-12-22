@@ -7,7 +7,7 @@ FROM ${PYTHON_IMAGE}
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="ot-fortiquarantine" \
       org.opencontainers.image.description="Quarantine OT assets via Tenable OT Security → FortiManager / FortiGate" \
-      org.opencontainers.image.source="https://github.com/dkunzli-cyber/ot-fortiquarantine" \
+      org.opencontainers.image.source="https://github.com/kuek7/ot-fortiquarantine" \
       org.opencontainers.image.version="${VERSION}"
 
 # Security hardening at build time:

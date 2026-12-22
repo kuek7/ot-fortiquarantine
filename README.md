@@ -67,13 +67,13 @@ No Python dependencies — uses only the standard library.
 ## Quick install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dkunzli-cyber/ot-fortiquarantine/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/kuek7/ot-fortiquarantine/main/install.sh | sudo bash
 ```
 
 Or clone and run locally:
 
 ```bash
-git clone https://github.com/dkunzli-cyber/ot-fortiquarantine.git
+git clone https://github.com/kuek7/ot-fortiquarantine.git
 cd ot-fortiquarantine
 sudo bash install.sh
 ```
@@ -310,7 +310,7 @@ Everything the tool and the installer connect to — nothing else, no telemetry:
 | tool | `SYSLOG_HOST` | audit events to your SIEM | only if set |
 | installer | FortiManager over SSH (admin login, once) | generate the API user's key | only when it creates the API user |
 | installer | download.docker.com, Docker Hub (`python:3.12-slim`), Debian mirrors | install Docker, build the image | online install only — the offline bundle needs none |
-| installer | github.com/dkunzli-cyber/ot-fortiquarantine | fetch the source when not run from a checkout | `curl … \| bash` install only |
+| installer | github.com/kuek7/ot-fortiquarantine | fetch the source when not run from a checkout | `curl … \| bash` install only |
 
 ---
 
